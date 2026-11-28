@@ -1,0 +1,42 @@
+{
+  "name": "sleepmaxxing",
+  "version": "0.1.0",
+  "description": "Put idle Claude Code and pi sessions to sleep to free their memory; resume them on a keystroke.",
+  "license": "MIT",
+  "bin": {
+    "sleepmaxxing": "bin/sleepmaxxing.js"
+  },
+  "files": [
+    "bin/sleepmaxxing.js"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "keywords": [
+    "claude",
+    "claude-code",
+    "codex",
+    "pi",
+    "memory",
+    "terminal",
+    "pty"
+  ],
+  "scripts": {
+    "test": "node --test test/sleepmaxxing.test.js"
+  },
+  "optionalDependencies": {
+    "@sleepmaxxing/darwin-arm64": "0.1.0",
+    "@sleepmaxxing/darwin-x64": "0.1.0",
+    "@sleepmaxxing/linux-x64": "0.1.0",
+    "@sleepmaxxing/linux-arm64": "0.1.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xFlaviews/sleepmaxxing.git"
+  },
+  "homepage": "https://github.com/xFlaviews/sleepmaxxing"
+}

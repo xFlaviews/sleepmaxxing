@@ -84,8 +84,16 @@ impl Rules {
         if truthy("DISABLE_COMPACT") || truthy("DISABLE_AUTO_COMPACT") || settings_off(cwd) {
             return None;
         }
-        let state = std::fs::read_to_string(claude_json()).ok()?;
-        let flag = serde_json::from_str::<Value>(&state).ok()?["cachedGrowthBookFeatures"][FLAG].take();
+        // Only the flag: ~/.claude.json runs to hundreds of KB, and parsing it
+        // all into a Value left the sleeping wrapper several MB bigger.
+        #[derive(serde::Deserialize)]
+        struct ClaudeJson {
+            #[serde(rename = "cachedGrowthBookFeatures", default)]
+            features: std::collections::HashMap<String, Value>,
+        }
+        let file = std::fs::File::open(claude_json()).ok()?;
+        let mut state: ClaudeJson = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+        let flag = state.features.remove(FLAG).unwrap_or(Value::Null);
         Rules::from_flag(&flag, env_u64("CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS"))
     }
 

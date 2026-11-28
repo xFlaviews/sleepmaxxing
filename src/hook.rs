@@ -17,7 +17,8 @@ use crate::args::shell_quote;
 use crate::state::{now, write_atomic, HookState};
 
 /// Tools whose PostToolUse results we track.
-pub const TIMER_TOOLS: &str = "ScheduleWakeup|CronCreate|CronDelete";
+/// Bash, for background commands (`run_in_background`).
+pub const TIMER_TOOLS: &str = "ScheduleWakeup|CronCreate|CronDelete|Bash";
 /// Recurring cron jobs auto-expire after 7 days.
 const CRON_MAX_SECS: f64 = 7.0 * 86400.0 + 1800.0;
 
@@ -73,6 +74,7 @@ pub(crate) fn apply(state: &mut HookState, event: &Value, now: f64) {
             let input = &event["tool_input"];
             let response = &event["tool_response"];
             match event["tool_name"].as_str().unwrap_or("") {
+                "Bash" if input["run_in_background"].as_bool() == Some(true) => state.bg_shell_at = now,
                 "ScheduleWakeup" => {
                     state.wake_until = if input["stop"].as_bool() == Some(true) {
                         0.0
@@ -145,6 +147,10 @@ mod tests {
     #[test]
     fn compaction_window() {
         let mut s = HookState::default();
+        apply(&mut s, &json!({"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": "x"}}), 5.0);
+        assert_eq!(s.bg_shell_at, 0.0); // a foreground command
+        apply(&mut s, &json!({"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": "x", "run_in_background": true}}), 7.0);
+        assert_eq!(s.bg_shell_at, 7.0);
         apply(&mut s, &json!({"hook_event_name": "PreCompact", "trigger": "idle"}), 100.0);
         assert!(s.compacting(110.0));
         apply(&mut s, &json!({"hook_event_name": "PostCompact", "trigger": "idle"}), 130.0);

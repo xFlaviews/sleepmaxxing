@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use nix::errno::Errno;
@@ -54,9 +54,81 @@ const BURST_GAP: Duration = Duration::from_secs(5);
 const KILL_GRACE: Duration = Duration::from_secs(15);
 /// How long a resumed agent has to put the draft back before it is pasted.
 const DRAFT_WAIT: Duration = Duration::from_secs(8);
+/// A replayed Enter for a resumed Codex: not before this long after the text...
+const CODEX_ENTER_MIN: Duration = Duration::from_secs(2);
+/// ...and this long after it last looked busy or still resuming...
+const CODEX_ENTER_QUIET: Duration = Duration::from_millis(700);
+/// ...and at the latest after this.
+const CODEX_ENTER_MAX: Duration = Duration::from_secs(20);
+
+/// Keys from a replayed Enter on, held until a resumed Codex can take them.
+struct CodexEnter {
+    rest: Vec<u8>,
+    since: Instant,
+    busy_seen: Instant,
+}
 /// Turn off the terminal modes claude may have left on: kitty keyboard,
 /// bracketed paste, mouse and focus reporting, alternate screen; show the cursor.
 const RESET_MODES: &str = "\x1b[<u\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?1049l\x1b[?25h\x1b[0m";
+/// The modes while asleep: plain keys, but pastes stay bracketed, so a
+/// multi-line paste is one paste and its newlines don't each submit.
+const SLEEP_MODES: &str = "\x1b[<u\x1b[?2004h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?1049l\x1b[?25h\x1b[0m";
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// Keys that only wake a sleeping session: replayed, Enter would send the
+/// draft that comes back, Ctrl-C would clear it, Esc does nothing useful.
+fn only_wakes(keys: &[u8]) -> bool {
+    matches!(keys, b"\r" | b"\n" | b"\x03" | b"\x1b")
+}
+
+/// Cursor position reports (`ESC [ row ; col R`), the terminal's answer to a
+/// query the agent sent; with the other reports, not something typed.
+fn without_cursor_reports(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        let rest = &data[i..];
+        if rest.starts_with(b"\x1b[") {
+            let body = rest[2..].iter().take_while(|b| b.is_ascii_digit() || **b == b';').count();
+            if body > 0 && rest.get(2 + body) == Some(&b'R') && rest[2..2 + body].contains(&b';') {
+                i += 3 + body;
+                continue;
+            }
+        }
+        out.push(data[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Whether input holds text that could sit unsent in a prompt: printable
+/// characters outside escape sequences (not Esc, arrows, Ctrl-C, Enter).
+fn has_text(data: &[u8]) -> bool {
+    let data = without_cursor_reports(&without_terminal_reports(data));
+    let mut i = 0;
+    while i < data.len() {
+        match data[i] {
+            0x1b => {
+                // CSI `ESC [ … final` or SS3 `ESC O x`; a lone Esc is a key.
+                let rest = &data[i + 1..];
+                i += match rest.first() {
+                    Some(b'[') => 2 + rest[1..].iter().position(|b| (0x40..=0x7e).contains(b)).map_or(rest.len() - 1, |p| p + 1),
+                    Some(b'O') => 3,
+                    _ => 1,
+                };
+            }
+            b if b >= 0x20 && b != 0x7f => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Whether input is something the user typed, not only terminal replies.
+fn is_typed(data: &[u8]) -> bool {
+    !without_cursor_reports(&without_terminal_reports(data)).is_empty()
+}
 
 /// Input the terminal generates on its own: focus in and out. It must not
 /// count as a keystroke (or the session wakes when its pane is focused).
@@ -130,6 +202,7 @@ fn new_parser(ws: &Winsize) -> vt100::Parser<TitleCb> {
 pub enum Agent {
     Claude,
     Pi,
+    Codex,
 }
 
 impl Agent {
@@ -137,6 +210,7 @@ impl Agent {
         match self {
             Agent::Claude => "claude",
             Agent::Pi => "pi",
+            Agent::Codex => "codex",
         }
     }
 }
@@ -147,6 +221,7 @@ struct Signals {
     term: Arc<AtomicBool>,
     sleep_now: Arc<AtomicBool>,
     wake_now: Arc<AtomicBool>,
+    tstp: Arc<AtomicBool>,
     pipe: UnixStream,
 }
 
@@ -166,9 +241,11 @@ impl Signals {
         Ok(Self {
             winch: flag(&[libc::SIGWINCH])?,
             chld: flag(&[libc::SIGCHLD])?,
-            term: flag(&[libc::SIGTERM, libc::SIGHUP])?,
+            // Any of these would otherwise kill us with the terminal still raw.
+            term: flag(&[libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT])?,
             sleep_now: flag(&[libc::SIGUSR1])?,
             wake_now: flag(&[libc::SIGUSR2])?,
+            tstp: flag(&[libc::SIGTSTP])?,
             pipe: rx,
         })
     }
@@ -246,6 +323,25 @@ pub struct Session {
     /// Unsent text the prompt held when the session went to sleep: shown on
     /// the sleep screen and put back on wake.
     draft: Option<String>,
+    /// Codex: its session file and id once found, when the first codex was
+    /// started (the file is the one written since), and the last event seen.
+    codex_session: Option<(PathBuf, String)>,
+    started_at: SystemTime,
+    codex_seen_event: f64,
+    /// Codex: another wrapped Codex shared this directory, so which session
+    /// file is ours can't be told apart: never sleep.
+    codex_ambiguous: bool,
+    /// Claude: processes running background commands, remembered by pid so
+    /// one that `exec`s (and loses its shell-snapshot argv) still holds.
+    tool_pids: Vec<i32>,
+    bg_seen: f64,
+    /// Keys typed while the agent was exiting to sleep: they wake it again.
+    pending_input: Vec<u8>,
+    /// Codex: a replayed Enter (and what followed it) waiting for Codex to settle.
+    codex_enter: Option<CodexEnter>,
+    /// When the user last typed text (not just Esc, arrows or Ctrl-C): for
+    /// Codex, what could be unsent in its prompt.
+    last_text_at: f64,
 }
 
 fn stdin() -> BorrowedFd<'static> {
@@ -277,13 +373,34 @@ fn winsize() -> Winsize {
     ws
 }
 
-fn rss_kb(pid: Pid) -> u64 {
-    Command::new("ps")
-        .args(["-o", "rss=", "-p", &pid.to_string()])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
-        .unwrap_or(0)
+/// RSS of `root` and everything under it: the agent plus its MCP servers
+/// and helpers, all of which stop when it does.
+fn tree_rss_kb(root: Pid) -> u64 {
+    let Ok(o) = Command::new("ps").args(["-A", "-o", "pid=,ppid=,rss="]).output() else { return 0 };
+    let procs: Vec<(i32, i32, u64)> = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace().map(|x| x.parse::<i64>().ok());
+            Some((f.next()?? as i32, f.next()?? as i32, f.next()?? as u64))
+        })
+        .collect();
+    sum_tree(&procs, root.as_raw())
+}
+
+fn sum_tree(procs: &[(i32, i32, u64)], root: i32) -> u64 {
+    let mut total = 0;
+    let mut stack = vec![root];
+    while let Some(p) = stack.pop() {
+        for &(pid, ppid, rss) in procs {
+            if pid == p {
+                total += rss;
+            }
+            if ppid == p && pid != p {
+                stack.push(pid);
+            }
+        }
+    }
+    total
 }
 
 fn child_of(parent: Pid) -> Option<Pid> {
@@ -298,12 +415,55 @@ fn child_of(parent: Pid) -> Option<Pid> {
 /// Background Bash/Monitor commands run as `bash -c source
 /// .../shell-snapshots/...` under claude; MCP servers do not.
 pub(crate) fn has_tool_processes(pid: Pid) -> bool {
-    let Ok(o) = Command::new("ps").args(["-A", "-o", "ppid=,args="]).output() else { return false };
-    String::from_utf8_lossy(&o.stdout).lines().any(|l| {
-        let l = l.trim_start();
-        let (ppid, args) = l.split_once(' ').unwrap_or((l, ""));
-        ppid == pid.to_string() && args.contains("shell-snapshots")
-    })
+    !tool_children(pid, None).is_empty()
+}
+
+/// Direct children of `parent` that run tool commands: those whose argv shows
+/// Claude's shell snapshot, plus (with `born_after`) any started since then,
+/// since a command that `exec`s replaces that argv within milliseconds.
+fn tool_children(parent: Pid, born_after: Option<f64>) -> Vec<i32> {
+    let Ok(o) = Command::new("ps").args(["-A", "-o", "pid=,ppid=,etime=,args="]).output() else { return vec![] };
+    parse_tool_children(&String::from_utf8_lossy(&o.stdout), parent.as_raw(), born_after, now())
+}
+
+fn parse_tool_children(ps: &str, parent: i32, born_after: Option<f64>, now: f64) -> Vec<i32> {
+    ps.lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            let (pid, ppid, etime) = (f.next()?.parse::<i32>().ok()?, f.next()?.parse::<i32>().ok()?, f.next()?);
+            let args: Vec<&str> = f.collect();
+            if ppid != parent {
+                return None;
+            }
+            let snapshot = args.iter().any(|a| a.contains("shell-snapshots"));
+            // ps rounds the start down to the second: allow 2 s of slack.
+            let fresh = born_after.is_some_and(|t| etime_secs(etime).is_some_and(|e| now - e >= t - 2.0));
+            (snapshot || fresh).then_some(pid)
+        })
+        .collect()
+}
+
+/// `ps` etime, `[[dd-]hh:]mm:ss`, in seconds.
+fn etime_secs(s: &str) -> Option<f64> {
+    let (days, rest) = s.split_once('-').map_or((0.0, s), |(d, r)| (d.parse().unwrap_or(0.0), r));
+    let secs = rest.split(':').try_fold(0.0, |acc, p| p.parse::<f64>().ok().map(|v| acc * 60.0 + v))?;
+    Some(days * 86_400.0 + secs)
+}
+
+/// SIGKILL the agent's process group and the leader's: the leader starts the
+/// agent in a group of its own, where the agent's children are too, and a
+/// child that ignores the hangup would outlive a kill of the leader alone.
+fn kill_tree(leader: Pid, agent: Option<Pid>) {
+    let agent = agent.or_else(|| child_of(leader));
+    if let Some(a) = agent {
+        let _ = nix::sys::signal::killpg(a, Signal::SIGKILL);
+    }
+    let _ = nix::sys::signal::killpg(leader, Signal::SIGKILL);
+    let _ = kill(leader, Signal::SIGKILL);
+}
+
+fn alive(pid: i32) -> bool {
+    kill(Pid::from_raw(pid), None).is_ok()
 }
 
 impl Session {
@@ -348,6 +508,15 @@ impl Session {
             pi_resume: None,
             pi_seen_event: 0.0,
             draft: None,
+            codex_session: None,
+            started_at: SystemTime::now(),
+            codex_seen_event: 0.0,
+            codex_ambiguous: false,
+            tool_pids: vec![],
+            bg_seen: 0.0,
+            pending_input: vec![],
+            codex_enter: None,
+            last_text_at: 0.0,
         })
     }
 
@@ -372,6 +541,11 @@ impl Session {
     fn spawn(&mut self, claude_args: &[String], cwd: Option<&std::path::Path>) -> Result<()> {
         let ws = winsize();
         let pty = openpty(Some(&ws), None)?;
+        // Only the leader may hold the PTY: with our master fd inherited, the
+        // agent would live on after we die (kill -9) instead of getting SIGHUP.
+        for fd in [pty.master.as_raw_fd(), pty.slave.as_raw_fd()] {
+            nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC))?;
+        }
         let mut argv: Vec<String> = vec![];
         if self.track_timers {
             argv.push("--settings".into());
@@ -388,8 +562,11 @@ impl Session {
                 argv.push("--plugin-dir".into());
                 argv.push(draft::claude_mod_dir().to_string_lossy().into_owned());
             }
+            Agent::Codex => {}
         }
         argv.extend_from_slice(claude_args);
+        self.pending_input.clear();
+        self.codex_enter = None;
         // A report is this process's: never one left by the one before.
         let _ = std::fs::remove_file(draft::out_path(self.me));
         let slave = pty.slave;
@@ -445,6 +622,10 @@ impl Session {
         }
         let code = self.event_loop(&signals);
         out(RESET_MODES.as_bytes());
+        if self.asleep || self.waking.as_ref().is_some_and(|w| !w.revealed) {
+            // The frozen frame stays; the shell's prompt goes below it.
+            out(format!("\x1b[{};1H\r\n", winsize().ws_row).as_bytes());
+        }
         self.cooked_mode();
         crate::state::cleanup(self.me);
         Ok(code)
@@ -462,7 +643,7 @@ impl Session {
             if let Some(fd) = master_fd {
                 fds.push(PollFd::new(unsafe { BorrowedFd::borrow_raw(fd) }, PollFlags::POLLIN));
             }
-            let timeout = if self.waking.is_some() { WAKE_POLL } else { TICK };
+            let timeout = if self.waking.is_some() || self.codex_enter.is_some() { WAKE_POLL } else { TICK };
             let _ = poll(&mut fds, PollTimeout::from(timeout.as_millis() as u16));
             let ready = |i: usize| fds.get(i).and_then(|f| f.revents()).is_some_and(|r| !r.is_empty());
             let (stdin_ready, sig_ready, master_ready) = (ready(0), ready(1), ready(2));
@@ -491,6 +672,9 @@ impl Session {
                 && let Some(code) = self.reap() {
                     return code;
                 }
+            if take(&signals.tstp) {
+                self.stop_self();
+            }
             if take(&signals.wake_now) && self.asleep {
                 self.wake(vec![]);
             }
@@ -499,6 +683,9 @@ impl Session {
             }
             if self.waking.is_some() {
                 self.check_ready();
+            }
+            if self.codex_enter.is_some() && self.waking.is_none() {
+                self.drive_codex_enter();
             }
             if last_tick.elapsed() >= TICK {
                 last_tick = Instant::now();
@@ -543,19 +730,75 @@ impl Session {
     fn on_input(&mut self, data: &[u8]) {
         if self.asleep {
             let keys = without_terminal_reports(data);
-            if !keys.is_empty() {
-                self.wake(keys);
+            if keys == b"\x1a" {
+                self.stop_self(); // Ctrl-Z: back to the shell, still asleep
+            } else if !keys.is_empty() {
+                self.wake(if only_wakes(&keys) { vec![] } else { keys });
             }
         } else if let Some(w) = &mut self.waking
             && !w.revealed {
-            w.held_input.extend_from_slice(data);
+            // Replies to an old process's queries are no use to the new one.
+            w.held_input.extend_from_slice(&without_terminal_reports(data));
             self.draw_waking_screen();
-        } else if let Some(child) = &self.child
-            && child.stopping_since.is_none() {
-                write_all(child.master.as_raw_fd(), data);
+        } else if let Some(child) = &self.child {
+            if child.stopping_since.is_some() {
+                // Too late for this process: hold them for the next one.
+                self.pending_input.extend_from_slice(&without_terminal_reports(data));
+                return;
+            }
+            write_all(child.master.as_raw_fd(), data);
+            if self.codex_enter.is_some() && has_text(data) {
+                log("typing while a replayed Enter waited for Codex; leaving it to the user");
+                self.codex_enter = None;
+            }
+            // Terminal replies to the agent's own queries aren't use.
+            if is_typed(data) {
                 self.last_activity = Instant::now();
                 self.last_input_at = now();
             }
+            if has_text(data) {
+                self.note_text();
+            }
+        }
+    }
+
+    fn note_text(&mut self) {
+        self.last_text_at = now();
+    }
+
+    /// Stop ourselves (Ctrl-Z while asleep, or a SIGTSTP from outside): give
+    /// the shell a sane terminal, and on `fg` take it back and redraw.
+    fn stop_self(&mut self) {
+        let rows = winsize().ws_row;
+        out(format!("{RESET_MODES}\x1b[{rows};1H\r\n").as_bytes());
+        self.cooked_mode();
+        let _ = kill(Pid::from_raw(std::process::id() as i32), Signal::SIGSTOP);
+        // Continued by `fg`.
+        self.raw_mode();
+        if self.asleep {
+            self.draw_sleep_screen();
+        } else if let Some(c) = &self.child {
+            // The shell drew over the agent's screen and turned its modes off:
+            // put both back from our copy, then let the agent repaint too.
+            let screen = self.parser.screen();
+            let mut s = String::new();
+            if screen.alternate_screen() {
+                s.push_str("\x1b[?1049h");
+            }
+            s.push_str(&screen.contents_formatted());
+            s.push_str(&screen.input_mode_formatted());
+            out(s.as_bytes());
+            let real = winsize();
+            let shrunk = Winsize { ws_row: real.ws_row.saturating_sub(1).max(1), ..real };
+            unsafe {
+                let _ = set_winsize(c.master.as_raw_fd(), &shrunk);
+            }
+            // Back to back, the two sizes get coalesced and nothing repaints.
+            std::thread::sleep(Duration::from_millis(150));
+            unsafe {
+                let _ = set_winsize(c.master.as_raw_fd(), &real);
+            }
+        }
     }
 
     fn resize(&mut self) {
@@ -617,6 +860,11 @@ impl Session {
         self.draw_sleep_screen();
         herdr::mark_asleep(self.agent.name());
         self.status.save();
+        let pending = std::mem::take(&mut self.pending_input);
+        if !pending.is_empty() {
+            log(&format!("{} bytes typed while going to sleep; waking", pending.len()));
+            self.wake(if only_wakes(&pending) { vec![] } else { pending });
+        }
         None
     }
 
@@ -642,7 +890,11 @@ impl Session {
     fn shutdown(&mut self, sig: Signal) -> i32 {
         self.stop_compacting();
         let Some(pid) = self.child.as_ref().map(|c| c.pid) else { return 128 + sig as i32 };
-        self.reveal();
+        // A resume still hidden stays hidden: its startup output asks the
+        // terminal things, and the answers would land in the shell after us.
+        if self.waking.as_ref().is_some_and(|w| w.revealed) {
+            self.reveal();
+        }
         let _ = kill(pid, sig);
         let mut buf = vec![0u8; 64 * 1024];
         let deadline = Instant::now() + KILL_GRACE;
@@ -657,7 +909,7 @@ impl Session {
                 }
             }
         }
-        let _ = kill(pid, Signal::SIGKILL);
+        kill_tree(pid, self.child.as_ref().and_then(|c| c.claude));
         128 + sig as i32
     }
 
@@ -672,6 +924,10 @@ impl Session {
     }
 
     fn title(&self) -> String {
+        if self.agent == Agent::Codex
+            && let Some(name) = self.codex_session.as_ref().and_then(|(_, id)| crate::codex::thread_name(id)) {
+                return name;
+            }
         if self.agent == Agent::Pi {
             let t = self.pi_state().title.unwrap_or_default();
             return if t.is_empty() { self.status.session_id.clone().unwrap_or_default() } else { t };
@@ -686,7 +942,7 @@ impl Session {
     /// show the result.
     fn check_ready(&mut self) {
         let Some(w) = &self.waking else { return };
-        let (elapsed, starts_before) = (w.since.elapsed(), w.starts_before);
+        let (elapsed, starts_before, since) = (w.since.elapsed(), w.starts_before, w.since);
         if self.last_output.elapsed() < READY_QUIET && elapsed < READY_TIMEOUT {
             return;
         }
@@ -705,6 +961,14 @@ impl Session {
                 let st = self.pi_state();
                 let state = if st.dialogs > 0 { detect::State::Blocked } else { detect::State::Unknown };
                 (st.starts > 0 && !st.busy && st.dialogs == 0, state)
+            }
+            // Nothing to ask Codex: ready once the new process has drawn its
+            // prompt (`›`), gone quiet, and stopped counting itself busy while
+            // it loads the resumed session: until then Enter only queues.
+            Agent::Codex => {
+                let text = self.screen_text();
+                let drawn = self.last_output > since && text.lines().any(|l| l.trim_start().starts_with('›'));
+                (drawn && !codex_busy(&text), detect::State::Unknown)
             }
         };
         if ready && self.draft.is_some() {
@@ -736,6 +1000,9 @@ impl Session {
                 std::thread::sleep(Duration::from_millis(100));
                 self.pump_output(&mut vec![0u8; 64 * 1024]);
                 self.last_input_at = now();
+                if has_text(&held) {
+                    self.note_text();
+                }
             }
             self.finish_waking();
             return;
@@ -758,6 +1025,27 @@ impl Session {
         }
     }
 
+    /// Send a held Enter to a resumed Codex once it has settled: shown neither
+    /// "Resuming session" nor its busy hint for a while.
+    fn drive_codex_enter(&mut self) {
+        let text = self.screen_text();
+        let Some(c) = &mut self.codex_enter else { return };
+        if codex_busy(&text) || text.contains("Resuming session") {
+            c.busy_seen = Instant::now();
+        }
+        let settled = c.since.elapsed() >= CODEX_ENTER_MIN && c.busy_seen.elapsed() >= CODEX_ENTER_QUIET;
+        if !settled && c.since.elapsed() < CODEX_ENTER_MAX {
+            return;
+        }
+        let rest = std::mem::take(&mut c.rest);
+        log(&format!("replayed Enter sent to codex after {:.2}s", c.since.elapsed().as_secs_f64()));
+        self.codex_enter = None;
+        let Some(fd) = self.child.as_ref().map(|c| c.master.as_raw_fd()) else { return };
+        let enter = ENTERS.iter().find(|e| rest.starts_with(e)).map_or(1, |e| e.len());
+        write_all(fd, &rest[..enter.min(rest.len())]);
+        self.replay(&rest[enter.min(rest.len())..]);
+    }
+
     fn finish_waking(&mut self) {
         self.reveal();
         self.waking = None;
@@ -771,7 +1059,7 @@ impl Session {
         if let Some(c) = &mut self.child
             && let Some(since) = c.stopping_since {
                 if since.elapsed() >= KILL_GRACE {
-                    let _ = kill(c.pid, Signal::SIGKILL);
+                    kill_tree(c.pid, c.claude);
                 }
                 return;
             }
@@ -792,6 +1080,10 @@ impl Session {
             self.tick_pi();
             return;
         }
+        if self.agent == Agent::Codex {
+            self.tick_codex();
+            return;
+        }
 
         // Claude compacting the conversation on its own, as it does to an
         // idle session before the prompt cache expires, is housekeeping, not
@@ -809,7 +1101,7 @@ impl Session {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         // The footer under the prompt box (status line, notices) redraws on
         // its own; only the conversation and the prompt count as activity.
-        detect::through_prompt_box(&self.parser.screen().contents()).hash(&mut h);
+        detect::activity_text(&self.parser.screen().contents(), self.parser.screen().size().1.get() as usize).hash(&mut h);
         let hash = h.finish();
         if hash != self.screen_hash {
             self.screen_hash = hash;
@@ -821,6 +1113,16 @@ impl Session {
             }
             self.last_change = Instant::now();
             self.status.held_by = None; // re-evaluated once idle again
+        }
+        if let Some(claude) = self.child.as_ref().and_then(|c| c.claude) {
+            let born_after = (hooks.bg_shell_at > self.bg_seen).then_some(hooks.bg_shell_at);
+            self.bg_seen = self.bg_seen.max(hooks.bg_shell_at);
+            self.tool_pids.retain(|&p| alive(p));
+            for p in tool_children(claude, born_after) {
+                if !self.tool_pids.contains(&p) {
+                    self.tool_pids.push(p);
+                }
+            }
         }
         if let Some(id) = hooks.session_id {
             self.status.session_id = Some(id);
@@ -837,6 +1139,11 @@ impl Session {
 
     /// Whether a Claude draft keeps the session awake, and why.
     fn claude_draft_hold(&self) -> Option<String> {
+        if detect::prompt_box_shell_mode(&self.screen_text()) {
+            // The mod can put back the text but not `!` mode: it would come
+            // back as a prompt to the model.
+            return Some("unsent shell command in the prompt".into());
+        }
         let held = Some("unsent text in the prompt".to_string());
         if !self.cfg.sleep_with_draft {
             return held;
@@ -857,6 +1164,7 @@ impl Session {
         let text = match self.agent {
             Agent::Claude => draft::ClaudeReport::load(&draft::out_path(self.me))?.text,
             Agent::Pi => self.pi_state().draft_text,
+            Agent::Codex => return None,
         };
         (!text.trim().is_empty()).then_some(text)
     }
@@ -866,6 +1174,7 @@ impl Session {
         let restored = match self.agent {
             Agent::Claude => draft::ClaudeReport::load(&draft::out_path(self.me)).map_or(0.0, |r| r.restored),
             Agent::Pi => self.pi_state().draft_restored,
+            Agent::Codex => return None,
         };
         (restored != 0.0).then_some(restored > 0.0)
     }
@@ -898,6 +1207,63 @@ impl Session {
         self.status.save();
     }
 
+    /// Codex's idle clock runs from the last key typed and the last line of
+    /// its session file, not from the screen; a running turn keeps it at now.
+    fn tick_codex(&mut self) {
+        let want = crate::codex::resumed_id(&self.args);
+        if want.is_none() && !self.codex_ambiguous {
+            let me = self.me;
+            let dir = self.status.cwd.clone();
+            self.codex_ambiguous = crate::state::Status::load_all()
+                .iter()
+                .any(|s| s.pid != me && s.agent == "codex" && s.cwd == dir);
+        }
+        if self.codex_ambiguous {
+            self.codex_session = None; // may be the other one's; don't show it
+            self.status.session_id = None;
+        }
+        if !self.codex_ambiguous {
+            // Look again every tick: a second candidate showing up later
+            // (another Codex here) means ours can't be told apart any more.
+            let dir = crate::codex::work_dir(&self.args, &self.cwd);
+            let found = crate::codex::find_sessions(&dir, self.started_at, want.as_deref(), &self.screen_text());
+            match found.as_slice() {
+                [] => {}
+                [one] if want.is_some() || self.codex_session.as_ref().is_none_or(|s| s.1 == one.1) => {
+                    self.codex_session = Some(one.clone());
+                }
+                _ => {
+                    log(&format!("{} codex sessions could be ours; never sleeping this one", found.len().max(2)));
+                    self.codex_ambiguous = true;
+                    self.codex_session = None;
+                    self.status.session_id = None;
+                }
+            }
+        }
+        if let Some((path, id)) = &self.codex_session {
+            let turn = crate::codex::last_turn(path);
+            if turn.last_event > self.codex_seen_event {
+                self.codex_seen_event = turn.last_event;
+                let ago = Duration::from_secs_f64((now() - turn.last_event).max(0.0));
+                let at = Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
+                self.last_activity = self.last_activity.max(at);
+                self.status.held_by = None; // re-evaluated once idle again
+            }
+            if turn.busy {
+                self.last_activity = Instant::now();
+            }
+            self.status.session_id = Some(id.clone());
+        }
+        self.status.title = self.title();
+        self.cfg = Config::load();
+        let idle = self.last_activity.elapsed().as_secs_f64();
+        if idle >= self.cfg.idle_minutes * 60.0 {
+            self.try_hibernate(false);
+        }
+        self.status.since = now() - idle;
+        self.status.save();
+    }
+
     /// Why the session cannot sleep right now, if anything.
     fn held_by(&self) -> Option<String> {
         if !self.cfg.enabled {
@@ -911,6 +1277,29 @@ impl Session {
             let draft_ok = self.cfg.sleep_with_draft && st.polled_at >= self.last_input_at;
             if let Some(why) = st.held_by(draft_ok) {
                 return Some(why);
+            }
+            return None;
+        }
+        if self.agent == Agent::Codex {
+            if self.codex_ambiguous {
+                return Some("can't tell this session's conversation apart from another Codex in this directory".into());
+            }
+            // A background terminal outlives the turn (its process belongs to
+            // Codex's daemon, out of our sight); Codex shows it in the footer.
+            if codex_background_terminals(&self.screen_text()) {
+                return Some("codex background terminal running".into());
+            }
+            let Some((path, _)) = &self.codex_session else {
+                return Some("no saved conversation for this session".into());
+            };
+            let turn = crate::codex::last_turn(path);
+            if turn.busy {
+                return Some("codex is working".into());
+            }
+            // Codex can't report its prompt box, so any key after the last
+            // prompt (keys typed during a turn included) may be unsent text.
+            if self.last_text_at > turn.last_prompt {
+                return Some("keys typed since the last prompt".into());
             }
             return None;
         }
@@ -959,7 +1348,7 @@ impl Session {
                 return Some(why);
             }
         }
-        if self.child.as_ref().and_then(|c| c.claude).is_some_and(has_tool_processes) {
+        if self.tool_pids.iter().any(|&p| alive(p)) {
             return Some("background shell".into());
         }
         None
@@ -1050,8 +1439,15 @@ impl Session {
             return;
         }
         let pid = child.pid;
-        self.status.freed_kb = rss_kb(pid) + child.claude.map(rss_kb).unwrap_or(0);
+        self.status.freed_kb = tree_rss_kb(pid);
         self.draft = if self.cfg.sleep_with_draft { self.last_draft() } else { None };
+        // A report older than the last key can hold text since deleted (held_by
+        // let it sleep because the box on screen is empty): don't bring it back.
+        if self.agent == Agent::Claude
+            && draft::ClaudeReport::load(&draft::out_path(self.me)).is_some_and(|r| r.at / 1000.0 < self.last_input_at)
+        {
+            self.draft = None;
+        }
         if self.agent == Agent::Pi {
             let st = self.pi_state();
             let cwd = st.cwd.map(PathBuf::from).unwrap_or_else(|| self.cwd.clone());
@@ -1078,11 +1474,25 @@ impl Session {
         let mut buf = vec![0u8; 64 * 1024];
         let (mut start, mut i) = (0, 0);
         while i < data.len() {
+            if data[i..].starts_with(PASTE_START) {
+                // A paste: one write, its newlines stay newlines.
+                let end = data[i..].windows(PASTE_END.len()).position(|w| w == PASTE_END).map_or(data.len(), |e| i + e + PASTE_END.len());
+                i = end;
+                continue;
+            }
             let Some(enter) = ENTERS.iter().find(|e| data[i..].starts_with(e)) else {
                 i += 1;
                 continue;
             };
             write_all(fd, &data[start..i]);
+            if self.agent == Agent::Codex {
+                // A resumed Codex loads for several seconds and drops an
+                // Enter meanwhile (it only queues). Send the rest, from this
+                // Enter on, once it has settled: see drive_codex_enter.
+                let now = Instant::now();
+                self.codex_enter = Some(CodexEnter { rest: data[i..].to_vec(), since: now, busy_seen: now });
+                return;
+            }
             std::thread::sleep(Duration::from_millis(250));
             self.pump_output(&mut buf);
             if self.agent == Agent::Claude && agents_panel_open(&self.screen_text()) {
@@ -1102,7 +1512,7 @@ impl Session {
     /// card, so keys reach us plainly.
     fn draw_frozen_screen(&self, badge: &str) {
         let screen = self.parser.screen();
-        let mut s = String::from(RESET_MODES);
+        let mut s = String::from(SLEEP_MODES);
         s.push_str(&format!("\x1b]0;💤 {}\x07", self.status.title));
         s.push_str(&screen.contents_formatted());
         s.push_str(&badge_at(screen.size().0.get(), screen.size().1.get(), badge));
@@ -1118,7 +1528,7 @@ impl Session {
         let mut s = String::new();
         // Undo the modes claude left on: kitty keyboard, bracketed paste,
         // mouse reporting, alternate screen; then show the cursor and clear.
-        s.push_str(RESET_MODES);
+        s.push_str(SLEEP_MODES);
         s.push_str("\x1b[2J\x1b[H");
         s.push_str(&format!("\x1b]0;💤 {title}\x07"));
         let since = chrono_like(self.status.since);
@@ -1197,6 +1607,7 @@ impl Session {
                 argv.push(id);
                 (argv, None)
             }
+            Agent::Codex => (crate::codex::resume_args(&self.args, &id), None),
             Agent::Pi => {
                 let Some((file, cwd)) = self.pi_resume.clone() else { return };
                 // The next session_start in it is the resumed pi's.
@@ -1225,6 +1636,21 @@ impl Session {
         self.status.since = now();
         self.status.save();
     }
+}
+
+/// Codex's footer while it counts itself busy (a turn, or loading a resumed
+/// session): Enter queues the message instead of sending it.
+fn codex_busy(screen: &str) -> bool {
+    screen.contains("tab to queue message") || screen.contains("esc to interrupt")
+}
+
+/// Codex's footer: `1 background terminal running`, `2 background terminals running`.
+fn codex_background_terminals(screen: &str) -> bool {
+    screen.lines().any(|l| {
+        let Some(i) = l.find(" background terminal") else { return false };
+        l[..i].rsplit(|c: char| !c.is_ascii_digit()).next().is_some_and(|n| !n.is_empty() && n != "0")
+            && l[i..].contains("running")
+    })
 }
 
 /// `text` in reverse video at the right end of the bottom row, padded so it
@@ -1322,6 +1748,69 @@ mod tests {
         assert_eq!(typed_preview(b"fix the testx\x7f\r"), "fix the test ⏎");
         assert_eq!(typed_preview(b"hi\x1b[Dthere\x1b[13u"), "hithere ⏎");
         assert_eq!(typed_preview(b"\x1b[A"), "");
+    }
+
+    #[test]
+    fn finds_tool_processes_even_after_exec() {
+        let ps = "  100     1  01:00 claude\n  \
+                    201   100  00:59 node mcp-server.js\n  \
+                    202   100  00:10 /bin/zsh -c source ~/.claude/shell-snapshots/s.sh && sleep 9\n  \
+                    203   100  00:03 python3 -c long_job()\n  \
+                    204   999  00:01 /bin/zsh -c shell-snapshots elsewhere\n";
+        // No background command reported: only the snapshot shell.
+        assert_eq!(parse_tool_children(ps, 100, None, 1000.0), vec![202]);
+        // A background command reported at t=996: the exec'd job (born at 997) too, not the MCP server.
+        assert_eq!(parse_tool_children(ps, 100, Some(996.0), 1000.0), vec![202, 203]);
+        assert_eq!(etime_secs("1-02:03:04"), Some(93_784.0));
+        assert_eq!(etime_secs("00:07"), Some(7.0));
+    }
+
+    #[test]
+    fn sees_codex_busy_while_it_loads() {
+        assert!(codex_busy("› reply\n  tab to queue message · ? for shortcuts"));
+        assert!(codex_busy("• Working (3s • esc to interrupt)"));
+        assert!(!codex_busy("› Ask Codex to do anything\n  ? for shortcuts"));
+    }
+
+    #[test]
+    fn sees_codex_background_terminals() {
+        assert!(codex_background_terminals("  • Working (27s) · 1 background terminal running"));
+        assert!(codex_background_terminals("› x\n  3 background terminals running · ? for shortcuts"));
+        assert!(!codex_background_terminals("› Ask Codex to do anything"));
+        assert!(!codex_background_terminals("0 background terminals running"));
+    }
+
+    #[test]
+    fn terminal_replies_are_not_typing() {
+        assert!(!is_typed(b"\x1b[?1;2;4c\x1b[1;1R")); // DA + cursor report, seen from tmux
+        assert!(!is_typed(b"\x1b[24;80R\x1b[I"));
+        assert!(is_typed(b"a"));
+        assert!(is_typed(b"\x1b[A")); // an arrow key
+        assert_eq!(without_cursor_reports(b"x\x1b[3;7Ry"), b"xy");
+    }
+
+    #[test]
+    fn text_is_what_could_sit_unsent() {
+        assert!(has_text(b"a") && has_text(b"\x1b[Ahello") && has_text("é".as_bytes()));
+        assert!(!has_text(b"\x1b") && !has_text(b"\x1b\x1b") && !has_text(b"\x03\r"));
+        assert!(!has_text(b"\x1b[A\x1b[B\x1bOP") && !has_text(b"\x1b[13;1u"));
+        assert!(!has_text(b"\x1b[?1;2c\x1b[5;9R"));
+        // A paste's markers aren't text, its body is.
+        assert!(has_text(b"\x1b[200~x\x1b[201~") && !has_text(b"\x1b[200~\x1b[201~"));
+    }
+
+    #[test]
+    fn only_bare_enter_ctrl_c_and_esc_just_wake() {
+        assert!(only_wakes(b"\r") && only_wakes(b"\x03") && only_wakes(b"\x1b"));
+        assert!(!only_wakes(b"a") && !only_wakes(b"\rx") && !only_wakes(b"\x1b[A"));
+    }
+
+    #[test]
+    fn sums_the_whole_process_tree() {
+        // 10 → 11 → 12, 10 → 13; 20 is someone else's.
+        let procs = [(10, 1, 100), (11, 10, 20), (12, 11, 3), (13, 10, 7), (20, 1, 999)];
+        assert_eq!(sum_tree(&procs, 10), 130);
+        assert_eq!(sum_tree(&procs, 11), 23);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 
-use crate::args::{Wait, find_real_claude, find_real_pi};
+use crate::args::{Wait, find_real_claude, find_real_codex, find_real_pi};
 use crate::herdr;
 use crate::state::{Config, Status, config_path, now, shim_dir};
 
@@ -235,12 +235,24 @@ pub fn install(write_rc: bool) -> Result<()> {
         println!("shim       {} -> {}", pi_shim.display(), exe.display());
         println!("real       {}", real_pi.display());
     }
+    // So is Codex.
+    let real_codex = find_real_codex(cfg.real_codex.as_deref(), Wait::No);
+    if let Some(real_codex) = &real_codex {
+        let codex_shim = dir.join("codex");
+        let _ = std::fs::remove_file(&codex_shim);
+        symlink(&exe, &codex_shim)?;
+        println!("shim       {} -> {}", codex_shim.display(), exe.display());
+        println!("real       {}", real_codex.display());
+    }
 
     let path = config_path();
     if !path.exists() {
         cfg.real_claude.get_or_insert_with(|| real.to_string_lossy().into_owned());
         if let Some(p) = &real_pi {
             cfg.real_pi.get_or_insert_with(|| p.to_string_lossy().into_owned());
+        }
+        if let Some(p) = &real_codex {
+            cfg.real_codex.get_or_insert_with(|| p.to_string_lossy().into_owned());
         }
         std::fs::create_dir_all(path.parent().unwrap())?;
         std::fs::write(&path, toml::to_string_pretty(&cfg)?)?;
@@ -341,7 +353,7 @@ fn rc_file() -> Option<PathBuf> {
 }
 
 pub fn uninstall() -> Result<()> {
-    for name in ["claude", "pi"] {
+    for name in ["claude", "pi", "codex"] {
         let shim = shim_dir().join(name);
         if std::fs::remove_file(&shim).is_ok() {
             println!("removed {}", shim.display());

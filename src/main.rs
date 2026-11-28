@@ -6,6 +6,7 @@
 //! Invoked as `sleepmaxxing` it is the management CLI.
 
 mod args;
+mod codex;
 mod detect;
 mod draft;
 mod cli;
@@ -23,13 +24,15 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 
 const USAGE: &str = "\
-sleepmaxxing: free the memory of idle Claude Code sessions
+sleepmaxxing: free the memory of idle Claude Code, Codex and pi sessions
 
 usage:
   claude [args...]                   via the shim: run Claude, hibernate when idle
   sleepmaxxing run [args...]     same, without the shim
   pi [args...]                       via the `pi` shim: the same for pi sessions
   sleepmaxxing pi [args...]      same, without the shim
+  codex [args...]                    via the `codex` shim: the same for Codex sessions
+  sleepmaxxing codex [args...]   same, without the shim
   sleepmaxxing status [--json|--watch]  wrapped sessions, their state and memory
   sleepmaxxing sleep <pid|id|pane|--current|all>  hibernate now (if nothing holds it awake)
   sleepmaxxing wake <pid|id|pane|--current|all>   resume a hibernated session
@@ -62,6 +65,18 @@ fn pi_shim(args: Vec<String>) -> anyhow::Result<i32> {
     session::Session::new(session::Agent::Pi, real, args)?.run()
 }
 
+fn codex_shim(args: Vec<String>) -> anyhow::Result<i32> {
+    let cfg = state::Config::load();
+    let real = args::find_real_codex(cfg.real_codex.as_deref(), args::Wait::ForUpdate)
+        .ok_or_else(|| anyhow::anyhow!("sleepmaxxing: real `codex` not found (set real_codex in {})", state::config_path().display()))?;
+    let tty = unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
+    if !tty || !codex::wants_wrapping(&args) {
+        let err = retry::exec(std::process::Command::new(&real).arg0("codex").args(&args));
+        anyhow::bail!("exec {}: {err}", real.display());
+    }
+    session::Session::new(session::Agent::Codex, real, args)?.run()
+}
+
 fn main() {
     let mut argv = std::env::args();
     let argv0 = argv.next().unwrap_or_default();
@@ -72,11 +87,14 @@ fn main() {
         shim(rest)
     } else if invoked_as == "pi" {
         pi_shim(rest)
+    } else if invoked_as == "codex" {
+        codex_shim(rest)
     } else {
         let (cmd, tail) = rest.split_first().map(|(c, t)| (c.as_str(), t.to_vec())).unwrap_or(("", vec![]));
         match cmd {
             "run" => shim(tail),
             "pi" => pi_shim(tail),
+            "codex" => codex_shim(tail),
             "__pty-leader" if !tail.is_empty() => Ok(leader::run(&tail[0], &tail[1..])),
             "__migrate-later" if tail.len() == 1 => Ok(migrate::run_later(&tail[0])),
             "__detect" => {

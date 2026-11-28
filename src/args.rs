@@ -150,6 +150,16 @@ pub fn find_real_pi(configured: Option<&str>, wait: Wait) -> Option<PathBuf> {
     )
 }
 
+pub fn find_real_codex(configured: Option<&str>, wait: Wait) -> Option<PathBuf> {
+    find_real(
+        wait,
+        "codex",
+        configured,
+        &[".local/bin/codex", ".npm-global/bin/codex", ".local/share/fnm/aliases/default/bin/codex", ".bun/bin/codex"],
+        &["/usr/local/bin/codex", "/opt/homebrew/bin/codex", "/usr/bin/codex"],
+    )
+}
+
 /// Whether a lookup waits out a self-update in progress (see retry.rs).
 #[derive(Clone, Copy)]
 pub enum Wait {

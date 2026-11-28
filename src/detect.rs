@@ -352,6 +352,33 @@ pub fn through_prompt_box(content: &str) -> &str {
     }
 }
 
+/// What counts as use on Claude's screen: everything through the prompt box,
+/// minus right-aligned notices (`Not loaded: …`, `◐ medium · /effort`) that
+/// Claude shows above the box for a while and then takes away on its own.
+pub fn activity_text(content: &str, cols: usize) -> String {
+    through_prompt_box(content)
+        .lines()
+        .map(|l| if is_right_aligned(l, cols) { "" } else { l })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Leading spaces from which a line is a right-aligned notice, not text.
+const RIGHT_ALIGNED: usize = 20;
+
+/// Far from the left edge, or indented and running to the right edge (a long
+/// notice in a narrow window).
+fn is_right_aligned(line: &str, cols: usize) -> bool {
+    let lead = line.len() - line.trim_start_matches(' ').len();
+    lead >= RIGHT_ALIGNED || (lead >= 2 && line.trim_end().chars().count() + 2 >= cols)
+}
+
+/// The prompt box is in shell mode (`!`): the line under its top rule starts with `!`.
+pub fn prompt_box_shell_mode(content: &str) -> bool {
+    let lines: Vec<&str> = content.lines().collect();
+    prompt_box_top(&lines).and_then(|t| lines.get(t + 1)).is_some_and(|l| l.trim_start().starts_with('!'))
+}
+
 fn above_prompt_box(content: &str) -> &str {
     let lines: Vec<&str> = content.lines().collect();
     match prompt_box_top(&lines) {
@@ -377,6 +404,23 @@ fn after_last_horizontal_rule(content: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn right_aligned_notices_are_not_use() {
+        let rule = "─".repeat(40);
+        let with = format!("⏺ ok\n{}Not loaded: a custom /ship\n{rule}\n❯ \n{rule}\n  footer", " ".repeat(30));
+        let without = format!("⏺ ok\n\n{rule}\n❯ \n{rule}\n  footer");
+        assert_eq!(activity_text(&with, 120), activity_text(&without, 120));
+        // A long notice at 120 columns has fewer than 20 leading spaces.
+        let narrow = format!("⏺ ok\n{}{}\n{rule}\n❯ \n{rule}", " ".repeat(18), "N".repeat(100));
+        assert_eq!(activity_text(&narrow, 120), activity_text(&without.replace("\n  footer", ""), 120));
+        // Ordinary indented text (code in an answer) still counts.
+        assert_ne!(activity_text(&format!("⏺ ok\n      let x = 1;\n{rule}\n❯ \n{rule}"), 120), activity_text(&format!("⏺ ok\n\n{rule}\n❯ \n{rule}"), 120));
+        let shell = format!("⏺ ok\n{rule}\n! echo hi\n{rule}\n  footer");
+        assert!(prompt_box_shell_mode(&shell));
+        assert!(!prompt_box_shell_mode(&format!("⏺ ok\n{rule}\n❯ echo hi\n{rule}")));
+    }
+
     use super::*;
 
     fn bundled() -> Detector {

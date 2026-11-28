@@ -1,0 +1,45 @@
+name: Bug report
+description: A session slept when it shouldn't have, didn't wake, or something else broke.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. start `claude` in ...
+        2. leave it idle while ...
+        3. ...
+  - type: textarea
+    id: status
+    attributes:
+      label: Output of `sleepmaxxing status`
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: sleepmaxxing version
+      description: "`sleepmaxxing --version`"
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: Agent and version
+      description: "e.g. `claude --version` or `pi --version`"
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: OS, terminal, multiplexer
+      placeholder: macOS 15.5, Ghostty, tmux 3.5
+    validations:
+      required: true

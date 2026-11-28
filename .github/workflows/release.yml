@@ -1,0 +1,88 @@
+# On a v* tag: build the four targets, attach tar.gz + sha256 to the GitHub
+# release (what install.sh downloads), and publish the npm packages.
+name: release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest, npm: darwin-arm64 }
+          - { target: x86_64-apple-darwin, os: macos-latest, npm: darwin-x64 }
+          # musl: static binaries that run on any distro's libc.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, npm: linux-x64 }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, npm: linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag matches Cargo.toml version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != Cargo.toml $version"; exit 1; }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          mkdir dist
+          tar -czf dist/sleepmaxxing-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release sleepmaxxing
+          cd dist && shasum -a 256 sleepmaxxing-${{ matrix.target }}.tar.gz > sleepmaxxing-${{ matrix.target }}.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.npm }}
+          path: dist/
+
+  github-release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  npm:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish platform packages, then the main package
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for dir in npm/platforms/*/; do
+            name=$(basename "$dir")
+            mkdir -p "$dir/bin"
+            tar -xzf artifacts/"$name"/sleepmaxxing-*.tar.gz -C "$dir/bin"
+            chmod 755 "$dir/bin/sleepmaxxing"
+            (cd "$dir" && npm pkg set version="$version" && npm publish --access public)
+          done
+          cd npm
+          npm pkg set version="$version"
+          for dir in platforms/*/; do
+            npm pkg set "optionalDependencies.@sleepmaxxing/$(basename "$dir")=$version"
+          done
+          npm publish --access public

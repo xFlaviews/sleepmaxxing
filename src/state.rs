@@ -20,7 +20,7 @@ pub fn now() -> f64 {
         .unwrap_or(0.0)
 }
 
-fn home() -> PathBuf {
+pub fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into())
 }
 
@@ -61,6 +61,8 @@ pub struct Config {
     pub real_claude: Option<String>,
     /// The real pi binary; found on PATH when unset.
     pub real_pi: Option<String>,
+    /// The real codex binary; found on PATH when unset.
+    pub real_codex: Option<String>,
     /// Compact a big sleeping conversation before its prompt cache expires,
     /// as Claude does to an idle one it still has open.
     pub compact_while_asleep: bool,
@@ -78,7 +80,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { idle_minutes: 30.0, enabled: true, exclude_dirs: vec![], real_claude: None, real_pi: None, compact_while_asleep: true, sleep_with_draft: true, sleep_with_remote_control: false, frozen_screen: true }
+        Self { idle_minutes: 30.0, enabled: true, exclude_dirs: vec![], real_claude: None, real_pi: None, real_codex: None, compact_while_asleep: true, sleep_with_draft: true, sleep_with_remote_control: false, frozen_screen: true }
     }
 }
 
@@ -123,6 +125,8 @@ pub struct HookState {
     pub compact_ended: f64,
     /// Directories added with /add-dir, which a resume doesn't restore.
     pub added_dirs: Vec<String>,
+    /// When Claude last started a background Bash command (run_in_background).
+    pub bg_shell_at: f64,
 }
 
 impl HookState {
@@ -199,7 +203,13 @@ impl Status {
             })
             .filter_map(|e| fs::read_to_string(e.path()).ok())
             .filter_map(|s| serde_json::from_str::<Status>(&s).ok())
-            .filter(|s| nix::sys::signal::kill(nix::unistd::Pid::from_raw(s.pid as i32), None).is_ok())
+            .filter(|s| {
+                let alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(s.pid as i32), None).is_ok();
+                if !alive {
+                    cleanup(s.pid); // a wrapper killed with -9 never cleaned up
+                }
+                alive
+            })
             .collect();
         out.sort_by_key(|s| s.pid);
         out
