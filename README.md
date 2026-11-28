@@ -73,6 +73,8 @@ A session only sleeps when nothing can be lost. It stays awake while:
 - Claude is working, a permission prompt or dialog is open, or you're mid-keystroke
 - a background shell, Monitor, subagent, `/loop` or cron job is running
 - the conversation isn't saved yet (the first seconds of a new session)
+- it runs in your home folder: Claude never remembers trusting `~`, so every
+  wake would stop at its trust dialog. Start Claude in a project folder
 
 Waking resumes with your original flags, plus what a plain `--resume` would
 lose: the permission mode you switched to with shift+tab and directories added

@@ -462,6 +462,12 @@ fn kill_tree(leader: Pid, agent: Option<Pid>) {
     let _ = kill(leader, Signal::SIGKILL);
 }
 
+fn is_home(dir: &std::path::Path) -> bool {
+    let home = crate::state::home();
+    let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    canon(dir) == canon(&home)
+}
+
 fn alive(pid: i32) -> bool {
     kill(Pid::from_raw(pid), None).is_ok()
 }
@@ -1272,6 +1278,11 @@ impl Session {
         if self.cfg.excludes(&self.cwd) {
             return Some("excluded directory".into());
         }
+        if self.agent == Agent::Claude && is_home(&self.cwd) {
+            // Claude never remembers trusting the home folder ("Yes lasts for
+            // this session only"), so every wake would stop at its dialog.
+            return Some("home folder: Claude asks to trust it again on every start".into());
+        }
         if self.agent == Agent::Pi {
             let st = self.pi_state();
             let draft_ok = self.cfg.sleep_with_draft && st.polled_at >= self.last_input_at;
@@ -1803,6 +1814,12 @@ mod tests {
     fn only_bare_enter_ctrl_c_and_esc_just_wake() {
         assert!(only_wakes(b"\r") && only_wakes(b"\x03") && only_wakes(b"\x1b"));
         assert!(!only_wakes(b"a") && !only_wakes(b"\rx") && !only_wakes(b"\x1b[A"));
+    }
+
+    #[test]
+    fn knows_the_home_folder() {
+        assert!(is_home(&crate::state::home()));
+        assert!(!is_home(&crate::state::home().join("Documents")));
     }
 
     #[test]
