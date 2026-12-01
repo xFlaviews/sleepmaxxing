@@ -10,6 +10,7 @@ WORK=${SMX_WORK:-${SMX_E2E_WORKDIR:-$HOME/smx-e2e-work}/A}
 IDLE=${SMX_IDLE:-20}
 GREP=/usr/bin/grep
 FAILS=0
+A_T0=$(date +%s)
 
 mkdir -p "$CFG/sleepmaxxing" "$RT" "$WORK"
 [ -f "$CFG/sleepmaxxing/config.toml" ] || echo 'sleep_with_remote_control = true' > "$CFG/sleepmaxxing/config.toml"
@@ -51,7 +52,8 @@ transcript() { local sid; sid=$(status_field "$1" session_id); ls ~/.claude/proj
 # How many user messages in the transcript contain $2 (0 = never submitted).
 submitted_count() {
   local f; f=$(transcript "$1"); [ -n "$f" ] || { echo 0; return; }
-  jq -c 'select(.type=="user") | .message.content | if type=="string" then . else (map(.text? // "") | join(" ")) end' "$f" 2>/dev/null \
+  # only this script's messages: with A_REUSE the conversation holds earlier runs too
+  jq -c --argjson t0 "$A_T0" 'select(.type=="user" and ((.timestamp // "") | sub("\\.[0-9]+Z$"; "Z") | (try fromdateiso8601 catch 0)) >= $t0) | .message.content | if type=="string" then . else (map(.text? // "") | join(" ")) end' "$f" 2>/dev/null \
     | $GREP -cF -- "$2"
 }
 
@@ -94,7 +96,10 @@ force_sleep() {
 # Wait for the idle timer to put it to sleep.
 wait_asleep() { wait_until "${2:-$((IDLE + 30))}" is_asleep "$1"; }
 # After a wake: resumed, prompt drawn and the waking badge gone.
-wait_woken() { wait_until "${2:-40}" bash -c "! tmux -L smx-A capture-pane -p -t $1 | $GREP -q 'waking…\|asleep ·'" && wait_until 20 is_awake "$1" && sleep 3; }
+# Past 8 s the wrapper reveals a slow agent before it is ready (held keys still
+# held), so also wait for the log to say the wake finished.
+wake_done() { awk '/wake input/{w=NR} /ready after|not ready in time/{r=NR} END{exit !(w && r > w)}' "$SMX_SCR/log-A-$1.txt" 2>/dev/null; }
+wait_woken() { wait_until "${2:-40}" bash -c "! tmux -L smx-A capture-pane -p -t $1 | $GREP -q 'waking…\|asleep ·'" && wait_until 20 is_awake "$1" && wait_until 40 wake_done "$1" && sleep 3; }
 
 # Kill this script's tmux sessions on exit; the server too when nothing else is left on it.
 cleanup_sessions() {
@@ -107,4 +112,6 @@ cleanup_sessions() {
 }
 # Clear Claude's prompt box (Ctrl-C clears typed text) and wait for the mod to report it.
 # (Wakes it first with a plain key: a lone Ctrl-C only wakes a sleeping session.)
-clear_box() { if is_asleep "$1"; then T send-keys -t "$1" x; wait_woken "$1"; fi; T send-keys -t "$1" C-c; wait_until 6 bash -c "[ -z \"\$(jq -r .text $RT/sleepmaxxing/$(wpid "$1").draft)\" ]"; sleep 1; }
+clear_box() { if is_asleep "$1"; then T send-keys -t "$1" x; wait_woken "$1"; fi; T send-keys -t "$1" C-c; wait_until 6 bash -c "[ -z \"\$(jq -r .text $RT/sleepmaxxing/$(wpid "$1").draft)\" ]"; sleep 1
+  # Ctrl-C keeps Claude's `!` shell mode; Backspace on the empty box leaves it.
+  if screen "$1" | LC_ALL=C $GREP -q '^!.\{0,3\}$'; then T send-keys -t "$1" BSpace; sleep 1; fi; }

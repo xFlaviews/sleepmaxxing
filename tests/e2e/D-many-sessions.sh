@@ -4,7 +4,9 @@
 # wrappers' RSS asleep; then one key each -> all must wake with the key in the
 # prompt and the earlier answer back on screen; nothing left over.
 #
-# Env: SMX_N (8; CI: 2)  SMX_IDLE_SECS (30)  SMX_SLEEP_WAIT (240)
+# SMX_IDS="id ..." resumes those conversations instead of starting new ones
+# (no new-session cost; the prompt is still sent).
+# Env: SMX_IDS  SMX_N (8; CI: 2)  SMX_IDLE_SECS (30)  SMX_SLEEP_WAIT (240)
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$HERE/D-lib.sh"
@@ -21,8 +23,10 @@ set_idle_minutes 600
 
 declare -a W
 echo "== starting $N claude sessions"
+read -r -a IDA <<<"${SMX_IDS:-}"
 for i in $(seq 1 "$N"); do
-  W[$i]=$(start_agent "s$i" "$BIN" run --dangerously-skip-permissions) || die "s$i: wrapper never registered"
+  RES=""; [ -n "${IDA[$((i - 1))]:-}" ] && RES="--resume ${IDA[$((i - 1))]}"
+  W[$i]=$(start_agent "s$i" "$BIN" run --dangerously-skip-permissions $RES) || die "s$i: wrapper never registered"
   note "s$i wrapper ${W[$i]}"
   sleep 2
 done
@@ -66,6 +70,14 @@ FREED=0; for i in $(seq 1 "$N"); do FREED=$((FREED + $(st_field "${W[$i]}" freed
 note "asleep: $(mb "$ASLEEP_KB") MB in $ASLEEP_N processes; wrappers alone: $(mb "$WR_KB") MB ($(mb $((WR_KB / N))) MB each)"
 note "freed (tree difference): $(mb $((AWAKE_KB - ASLEEP_KB))) MB; wrappers' own freed_kb sum: $(mb "$FREED") MB"
 check "asleep trees are only the wrappers ($ASLEEP_N processes for $N wrappers)" [ "$ASLEEP_N" = "$N" ]
+# Asleep, each wrapper is a fresh re-exec of itself: ~2.6 MB, named like the agent.
+MAXW=0; for i in $(seq 1 "$N"); do r=$(rss_of "${W[$i]}"); [ "$r" -gt "$MAXW" ] && MAXW=$r; done
+check "every asleep wrapper is light (max $MAXW KB < 4096 KB)" [ "$MAXW" -lt 4096 ]
+for i in $(seq 1 "$N"); do
+  c="$(cmd_of "${W[$i]}")"
+  case "$c" in "claude --dangerously-skip-permissions"*) ;; *) fail "s$i asleep process is named like the agent (ps: $c)";; esac
+done
+check "no sleep hand-over file left in the runtime dir ($(asleep_files))" [ "$(asleep_files)" = 0 ]
 LEFT="$(still_alive "$SNAP" | tr '\n' ' ')"
 check "no claude/MCP process of the awake trees survives sleep${LEFT:+: $LEFT}" [ -z "${LEFT// }" ]
 for i in $(seq 1 "$N"); do
@@ -83,8 +95,10 @@ sleep 6
 for i in $(seq 1 "$N"); do
   check "s$i woke" is_awake "${W[$i]}"
   check "s$i key z is in the prompt" pane_has "s$i" '❯.{0,4}z *$'
+  check "s$i key z not typed twice" eval '! pane_has "s$i" "❯.{0,4}zz"'
   check "s$i earlier answer back on screen" claude_answered "s$i"
 done
+check "no sleep hand-over file left after waking ($(asleep_files))" [ "$(asleep_files)" = 0 ]
 read -r WOKEN_KB WOKEN_N < <(total)
 note "woken: $(mb "$WOKEN_KB") MB in $WOKEN_N processes"
 

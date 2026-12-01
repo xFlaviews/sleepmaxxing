@@ -104,8 +104,24 @@ for c in "${CASES[@]}"; do
   left=$(our_claudes | tr '\n' ' ')
   check "$c: no claude of ours running" [ -z "$left" ]
   [ -n "$left" ] && note "stray: $left" && kill -9 $left 2>/dev/null
-  if [ "$sig" != KILLWIN ]; then
-    if wait_shell "$s" 10; then pass "$c: shell prompt back"; else fail "$c: shell prompt back"; screen "$s" | tail -4 | sed 's/^/  .. /'; fi
+  if [ "$sig" = KILL ]; then
+    # Accepted (BRIEF2 item 8): kill -9 can't reset the terminal's modes.
+    note "after kill -9 (modes may stay, accepted): $(T display -p -t "$s" '#{alternate_on} #{mouse_any_flag} #{cursor_flag}')"
+    T kill-session -t "$s" 2>/dev/null
+  elif [ "$sig" != KILLWIN ]; then
+    sleep 2
+    txt=$(screen "$s")
+    if [ "$state" = awake ] || [ "$sig" = TSTP5 ]; then
+      if wait_shell "$s" 10; then pass "$c: shell prompt back"; else fail "$c: shell prompt back"; echo "$txt" | /usr/bin/grep -v "^ *$" | tail -6 | sed "s/^/  screen: /"; fi
+    else
+      # Changed on purpose in round 2: the frozen frame lives on the alternate
+      # screen; leaving it gives the shell back its own (main) screen, cursor
+      # where it was, instead of moving the cursor to the bottom row.
+      check "$c: shell prompt shown" sh -c "echo \"\$1\" | grep -q 'SH\\$'" _ "$txt"
+      check "$c: frozen frame / badge gone (shell screen restored)" sh -c "! echo \"\$1\" | grep -q -e '💤' -e 'waking…'" _ "$txt"
+      [ "$FAILS" -gt 0 ] && echo "$txt" | /usr/bin/grep -v "^ *$" | tail -6 | sed "s/^/  screen: /"
+    fi
+    check "$c: alt screen off, mouse off, cursor visible" [ "$(T display -p -t "$s" '#{alternate_on} #{mouse_any_flag} #{mouse_standard_flag} #{cursor_flag}')" = "0 0 0 1" ]
     check_terminal_sane "$s" "$c"
     T kill-session -t "$s" 2>/dev/null
   fi

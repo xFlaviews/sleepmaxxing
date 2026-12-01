@@ -15,7 +15,9 @@ sleep 4
 send "$S" "Run the shell command: sleep 90 && echo cx-done > cx.txt   then reply with just: CXDONE"
 say "turn started; watching 95 s"
 if stays_awake "$S" 95; then pass "awake through a 90 s Codex turn"; else fail "slept during a running Codex turn"; screen "$S" | tail -10; fi
-wait_screen "$S" 'CXDONE' 90 && [ -f "$WORK/cx.txt" ] && pass "turn completed (cx.txt)" || fail "cx.txt missing / no CXDONE"
+# Match Codex's answer line, not the prompt that contains the word; Codex may
+# split the sleep into several polls, so the turn can run past the 95 s watch.
+wait_screen "$S" '• CXDONE' 90 && [ -f "$WORK/cx.txt" ] && pass "turn completed (cx.txt)" || fail "cx.txt missing / no CXDONE"
 t0=$SECONDS
 if wait_asleep "$S" $((IDLE + 60)); then
     dt=$((SECONDS - t0))

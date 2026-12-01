@@ -14,6 +14,8 @@ let lastAt = 0
 let restored = 0
 let draft = ''
 let tries = 0
+/** The draft-in file: the wrapper removes it when it gives up and pastes. */
+let inPath: string | undefined
 
 /** Writes the prompt box to `out` on a change, and every few seconds so the
  *  wrapper can tell a report is newer than the last key it passed through.
@@ -31,6 +33,15 @@ async function report($: any, force: boolean) {
 
 /** The prompt box mounts after session.start: try until it takes the draft. */
 async function restore($: any) {
+  // The wrapper took the draft back (it pastes it itself): filling now would
+  // put it in twice, or replace what the wrapper typed.
+  try {
+    if (inPath) await $.fs.read(inPath)
+  } catch {
+    restored = -1
+    await report($, true)
+    return
+  }
   const filled = await $.prompt.fill({ text: draft, mode: 'replace' })
   if (filled.isFilled || ++tries >= 100) {
     restored = filled.isFilled ? await $.clock.now() : -1
@@ -47,6 +58,7 @@ export const register: Register = on => {
     out = await $.env.get('SLEEPMAXXING_DRAFT_OUT')
     if (!out) return r
     const from = await $.env.get('SLEEPMAXXING_DRAFT_IN')
+    inPath = from
     if (from) {
       try {
         draft = JSON.parse(await $.fs.read(from)).text ?? ''

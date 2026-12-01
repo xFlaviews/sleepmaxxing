@@ -35,5 +35,6 @@ wait_asleep $S || force_sleep $S
 send_text $S "r"; sleep 0.1; send_text $S "eply with just: cxburst"; sleep 0.1; T send-keys -t $S Enter
 sleep 15
 check "burst + Enter submitted (rollout has it as a prompt)" [ "$(cx_count 'reply with just: cxburst')" -ge 1 ]
-check "burst text not left unsent in the box" bash -c "! tmux -L smx-A capture-pane -p -t $S | grep -q '^› reply with just: cxburst'"
+# Codex also shows sent prompts as "› ..." in the history: the box is the last "›" line.
+check "burst text not left unsent in the box" bash -c "! tmux -L smx-A capture-pane -p -t $S | grep '^›' | tail -1 | grep -q cxburst"
 finish

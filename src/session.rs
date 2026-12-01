@@ -49,6 +49,10 @@ const READY_QUIET: Duration = Duration::from_millis(300);
 const REVEAL_AFTER: Duration = Duration::from_secs(8);
 /// Give up on replaying held input if claude isn't ready by then.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Quiet needed before replaying keys into a wake that was slow (revealed).
+const LATE_READY_QUIET: Duration = Duration::from_secs(1);
+/// How long typed keys wait behind a dialog the resumed agent opened.
+const HOLD_BEHIND_DIALOG: Duration = Duration::from_secs(600);
 /// Screen changes closer together than this are one burst of activity.
 const BURST_GAP: Duration = Duration::from_secs(5);
 const KILL_GRACE: Duration = Duration::from_secs(15);
@@ -70,6 +74,9 @@ struct CodexEnter {
 /// Turn off the terminal modes claude may have left on: kitty keyboard,
 /// bracketed paste, mouse and focus reporting, alternate screen; show the cursor.
 const RESET_MODES: &str = "\x1b[<u\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?1049l\x1b[?25h\x1b[0m";
+/// RESET_MODES without leaving the alternate screen: when the main screen is
+/// showing, `?1049l` would still restore a stale saved cursor.
+const RESET_INPUT_MODES: &str = "\x1b[<u\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?25h\x1b[0m";
 /// The modes while asleep: plain keys, but pastes stay bracketed (a
 /// multi-line paste is one paste, its newlines don't each submit). The frame
 /// sits on the alternate screen, as the agent's own UI did, so the shell's
@@ -411,11 +418,33 @@ struct AsleepState {
     compact_seen: f64,
     pi_seen_event: f64,
     codex_seen_event: f64,
+    bg_seen: f64,
 }
 
 impl AsleepState {
     fn path(pid: u32) -> PathBuf {
         crate::state::runtime_dir().join(format!("{pid}.asleep.json"))
+    }
+}
+
+/// The signals that end or stop us, held across the sleep re-exec.
+fn exit_signals() -> nix::sys::signal::SigSet {
+    use nix::sys::signal::Signal::*;
+    let mut set = nix::sys::signal::SigSet::empty();
+    for s in [SIGTERM, SIGINT, SIGQUIT, SIGHUP, SIGTSTP] {
+        set.add(s);
+    }
+    set
+}
+
+/// A usable line-mode terminal when the original settings are lost.
+fn sane_tty() {
+    use nix::sys::termios::{InputFlags as I, LocalFlags as L, OutputFlags as O};
+    if let Ok(mut t) = termios::tcgetattr(stdin()) {
+        t.local_flags |= L::ICANON | L::ECHO | L::ECHOE | L::ECHOK | L::ISIG | L::IEXTEN;
+        t.input_flags |= I::ICRNL | I::IXON | I::BRKINT;
+        t.output_flags |= O::OPOST | O::ONLCR;
+        let _ = termios::tcsetattr(stdin(), SetArg::TCSANOW, &t);
     }
 }
 
@@ -721,9 +750,9 @@ impl Session {
     }
 
     fn finish(&mut self, code: i32) -> i32 {
-        // Leaving the alternate screen takes the frozen frame away with it and
-        // brings back the shell's screen as it was.
-        out(RESET_MODES.as_bytes());
+        // Mouse reports still in flight would land in the shell as text.
+        let _ = termios::tcflush(stdin(), termios::FlushArg::TCIFLUSH);
+        out(self.leave_modes().as_bytes());
         self.cooked_mode();
         crate::state::cleanup(self.me);
         code
@@ -819,7 +848,11 @@ impl Session {
         if let Some(w) = &mut self.waking
             && !w.revealed {
                 w.revealed = true;
-                out(b"\x1b[2J\x1b[H");
+                // Off the sleep screen and its modes first (alternate screen,
+                // mouse, bracketed paste): the agent's own startup output then
+                // sets whatever it wants, and a failed resume's error lands
+                // on the main screen, where it stays after we exit.
+                out(b"\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[?1049l\x1b[2J\x1b[H");
                 out(&std::mem::take(&mut w.output));
                 herdr::mark_awake(self.agent.name());
             }
@@ -873,8 +906,7 @@ impl Session {
     /// Stop ourselves (Ctrl-Z while asleep, or a SIGTSTP from outside): give
     /// the shell a sane terminal, and on `fg` take it back and redraw.
     fn stop_self(&mut self) {
-        // Leaving the alternate screen gives the shell back its own screen.
-        out(RESET_MODES.as_bytes());
+        out(self.leave_modes().as_bytes());
         self.cooked_mode();
         let _ = kill(Pid::from_raw(std::process::id() as i32), Signal::SIGSTOP);
         // Continued by `fg`.
@@ -974,6 +1006,16 @@ impl Session {
         None
     }
 
+    /// What gives the shell a sane terminal back: our input modes off, and
+    /// the alternate screen left only if we (asleep, waking) or the agent are
+    /// on it. Leaving it restores the main screen, where a non-fullscreen
+    /// agent's old UI sits with the saved cursor inside its prompt box: clear
+    /// from there down so the shell's prompt doesn't land in a stale box.
+    fn leave_modes(&self) -> String {
+        let in_alt = self.asleep || self.waking.as_ref().is_some_and(|w| !w.revealed) || self.parser.screen().alternate_screen();
+        if in_alt { format!("{RESET_INPUT_MODES}\x1b[?1049l\r\x1b[J") } else { RESET_INPUT_MODES.to_string() }
+    }
+
     /// Become a fresh copy of ourselves to sleep in: same pid, same terminal,
     /// with only what a sleeping session needs (the screen, what to resume).
     /// The heap the awake wrapper built up (the agent's screen updates, files
@@ -1008,17 +1050,28 @@ impl Session {
             compact_seen: self.compact_seen,
             pi_seen_event: self.pi_seen_event,
             codex_seen_event: self.codex_seen_event,
+            bg_seen: self.bg_seen,
         };
         let path = AsleepState::path(self.me);
         let Ok(json) = serde_json::to_vec(&state) else { return };
-        crate::state::write_atomic(&path, &json);
+        if !crate::state::write_atomic(&path, &json) {
+            log("could not write the hand-over file; sleeping as is");
+            return;
+        }
         // Look like the same `claude` to the terminal (which names tabs after
         // the process): same name and arguments, through the shim when it is
         // this binary; the state file goes in the environment.
         let shim = crate::state::shim_dir().join(self.agent.name());
         let same = |p: &std::path::Path| std::fs::canonicalize(p).ok() == std::fs::canonicalize(&self.exe).ok();
         let program = if same(&shim) { shim } else { PathBuf::from(&self.exe) };
-        let err = crate::retry::exec(Command::new(&program).arg0(self.agent.name()).args(&self.args).env(ASLEEP_ENV, &path));
+        // A signal between the exec and the new process installing its
+        // handlers would kill it with the terminal raw: hold them, the new
+        // process takes them once it's ready (the mask survives exec).
+        let _ = nix::sys::signal::sigprocmask(nix::sys::signal::SigmaskHow::SIG_BLOCK, Some(&exit_signals()), None);
+        // No retry: unlike starting the agent, staying as we are is fine.
+        #[allow(clippy::disallowed_methods)]
+        let err = Command::new(&program).arg0(self.agent.name()).args(&self.args).env(ASLEEP_ENV, &path).exec();
+        let _ = nix::sys::signal::sigprocmask(nix::sys::signal::SigmaskHow::SIG_UNBLOCK, Some(&exit_signals()), None);
         log(&format!("re-exec to sleep light failed, sleeping as is: {err}"));
         let _ = std::fs::remove_file(&path);
     }
@@ -1029,8 +1082,19 @@ impl Session {
         // Not for the agent we start on wake. Nothing else runs yet, so no
         // other thread reads the environment.
         unsafe { std::env::remove_var(ASLEEP_ENV) };
-        let st: AsleepState = serde_json::from_slice(&std::fs::read(path)?)?;
+        let st = std::fs::read(path).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice::<AsleepState>(&b)?));
         let _ = std::fs::remove_file(path);
+        let st = match st {
+            Ok(st) => st,
+            Err(e) => {
+                // The terminal is still as the sleeping process left it.
+                out(RESET_MODES.as_bytes());
+                sane_tty();
+                let _ = nix::sys::signal::sigprocmask(nix::sys::signal::SigmaskHow::SIG_UNBLOCK, Some(&exit_signals()), None);
+                eprint!("\r\nsleepmaxxing: this sleeping session's state is gone ({e:#}).\r\nIts conversation is safe: `claude --resume` (or `codex resume`) brings it back.\r\n");
+                return Ok(1);
+            }
+        };
         let agent = match st.agent.as_str() {
             "pi" => Agent::Pi,
             "codex" => Agent::Codex,
@@ -1058,9 +1122,11 @@ impl Session {
         s.compact_seen = st.compact_seen;
         s.pi_seen_event = st.pi_seen_event;
         s.codex_seen_event = st.codex_seen_event;
+        s.bg_seen = st.bg_seen;
         s.asleep = true;
         s.status.asleep = true;
         let signals = Signals::install()?;
+        let _ = nix::sys::signal::sigprocmask(nix::sys::signal::SigmaskHow::SIG_UNBLOCK, Some(&exit_signals()), None);
         s.raw_mode();
         if winsize().ws_row != st.rows || winsize().ws_col != st.cols {
             s.resize(); // resized during the exec
@@ -1146,8 +1212,11 @@ impl Session {
     /// show the result.
     fn check_ready(&mut self) {
         let Some(w) = &self.waking else { return };
-        let (elapsed, starts_before, since) = (w.since.elapsed(), w.starts_before, w.since);
-        if self.last_output.elapsed() < READY_QUIET && elapsed < READY_TIMEOUT {
+        let (elapsed, starts_before, since, revealed) = (w.since.elapsed(), w.starts_before, w.since, w.revealed);
+        // A wake slow enough to be revealed is a loaded machine: Claude can
+        // draw its box and still drop keys while it loads; let it settle.
+        let quiet = if revealed { LATE_READY_QUIET } else { READY_QUIET };
+        if self.last_output.elapsed() < quiet && elapsed < READY_TIMEOUT {
             return;
         }
         let (ready, state) = match self.agent {
@@ -1157,6 +1226,9 @@ impl Session {
                 // empty screen also classifies as idle, so the box is required.
                 let text = self.screen_text();
                 let state = self.detect().state;
+                // A slow machine can miss the SessionStart report: by the
+                // timeout, an idle prompt box is enough (never drop typed keys).
+                let started = started || elapsed >= READY_TIMEOUT;
                 (started && state == detect::State::Idle && detect::prompt_box_body(&text).is_some(), state)
             }
             Agent::Pi => {
@@ -1181,15 +1253,27 @@ impl Session {
                 None if elapsed < DRAFT_WAIT => return,
                 Some(true) => log("draft put back"),
                 _ => {
-                    // The mod or extension couldn't: paste it, newlines as
-                    // newlines (bracketed paste), never as Enter.
-                    log("draft not put back by the agent; pasting it");
-                    let bracketed = self.parser.screen().bracketed_paste();
-                    if let (Some(d), Some(c)) = (&self.draft, &self.child) {
-                        write_all(c.master.as_raw_fd(), &draft::paste(d, bracketed));
-                    }
-                    std::thread::sleep(Duration::from_millis(250));
+                    // The mod or extension couldn't, or not yet. Take the
+                    // draft back from it first (it stops filling once the file
+                    // is gone), then paste only if the box doesn't hold it yet:
+                    // a late fill plus a paste would put it in twice.
+                    let _ = std::fs::remove_file(draft::in_path(self.me));
+                    std::thread::sleep(Duration::from_millis(300));
                     self.pump_output(&mut vec![0u8; 64 * 1024]);
+                    let first = self.draft.as_deref().and_then(|d| d.lines().find(|l| !l.trim().is_empty())).unwrap_or("").trim().to_string();
+                    let in_box = detect::prompt_box_body(&self.screen_text()).is_some_and(|b| !first.is_empty() && b.contains(first.as_str()));
+                    if in_box || self.draft_restored() == Some(true) {
+                        log("draft put back (late)");
+                    } else {
+                        // Newlines as newlines (bracketed paste), never as Enter.
+                        log("draft not put back by the agent; pasting it");
+                        let bracketed = self.parser.screen().bracketed_paste();
+                        if let (Some(d), Some(c)) = (&self.draft, &self.child) {
+                            write_all(c.master.as_raw_fd(), &draft::paste(d, bracketed));
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                        self.pump_output(&mut vec![0u8; 64 * 1024]);
+                    }
                 }
             }
             self.draft = None;
@@ -1219,7 +1303,14 @@ impl Session {
             }
             self.reveal();
         }
-        // Never type held keys into whatever is on screen now.
+        // Never type held keys into whatever is on screen now. A dialog the
+        // user is answering (trust, login, a new MCP server; detect doesn't
+        // know them all) can take minutes: until the idle prompt box shows,
+        // keep the keys for it, up to a limit, so a session can't stay
+        // "waking" (and never sleep again) forever.
+        if elapsed >= READY_TIMEOUT && elapsed < HOLD_BEHIND_DIALOG {
+            return;
+        }
         if elapsed >= READY_TIMEOUT {
             if self.draft.take().is_some() {
                 log(&format!("not ready in time; the draft is left in {}", draft::in_path(self.me).display()));
@@ -1357,6 +1448,15 @@ impl Session {
         };
         if report.at / 1000.0 < self.last_input_at {
             return Some("typing".into()); // keys the mod hasn't seen yet
+        }
+        // A slow Claude can report its box before reading the last keys from
+        // the terminal: the report's time is after them, its text isn't. The
+        // box on screen is what Claude has drawn; the report must hold it.
+        let screen = self.screen_text();
+        if let Some(body) = detect::prompt_box_body(&screen)
+            && !report_covers(&report.text, body)
+        {
+            return Some("typing".into());
         }
         draft::unrestorable(&report.text).map(|why| format!("unsent text in the prompt ({why})"))
     }
@@ -1780,7 +1880,12 @@ impl Session {
             // The frame stays on the terminal. What's typed shows in its
             // prompt box, where it will land; without a box, in the badge.
             let ws = winsize();
-            let box_at = self.waking.as_ref().and_then(|w| w.box_at).filter(|&(r, c)| r < ws.ws_row && c + 1 < ws.ws_col);
+            let box_at = self
+                .waking
+                .as_ref()
+                .filter(|w| previewable(&w.held_input))
+                .and_then(|w| w.box_at)
+                .filter(|&(r, c)| r < ws.ws_row && c + 1 < ws.ws_col);
             let mut s = format!("\x1b]0;⠂ {}\x07", self.status.title);
             match box_at {
                 Some((row, col)) => {
@@ -1817,6 +1922,11 @@ impl Session {
             return;
         }
         log(&format!("wake input {:?}", String::from_utf8_lossy(&held_input)));
+        // No background command of the old agent survived it. A background
+        // Bash reported before the sleep must not make the new agent's
+        // children (its MCP servers) look like one.
+        self.bg_seen = self.bg_seen.max(self.hooks().bg_shell_at);
+        self.tool_pids.clear();
         self.stop_compacting();
         self.compact_plan = None;
         self.asleep = false;
@@ -1826,7 +1936,13 @@ impl Session {
         let starts_before = hooks.session_starts;
         let (argv, cwd) = match self.agent {
             Agent::Claude => {
-                let mut argv = args::for_resume(&self.args, self.resume_mode.as_deref(), &hooks.added_dirs);
+                // A dir trusted "for this session" only would stop every wake at
+                // Claude's trust dialog, whose default is "No, exit".
+                let (dirs, untrusted): (Vec<String>, Vec<String>) = hooks.added_dirs.iter().cloned().partition(|d| compact::claude_trusts(std::path::Path::new(d)));
+                for d in &untrusted {
+                    log(&format!("/add-dir {d} not restored: Claude only trusted it for that session"));
+                }
+                let mut argv = args::for_resume(&self.args, self.resume_mode.as_deref(), &dirs);
                 argv.push("--resume".into());
                 argv.push(id);
                 (argv, None)
@@ -1878,8 +1994,59 @@ fn codex_background_terminals(screen: &str) -> bool {
     })
 }
 
+/// Whether the mod's report of the prompt box holds what the screen shows in
+/// it: the end of the drawn text (spaces, the `❯` and wrapping aside). A
+/// collapsed paste shows a placeholder the report can't match: unrestorable
+/// anyway, so holding it awake is right.
+fn report_covers(report: &str, box_body: &str) -> bool {
+    let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace() && *c != '❯').collect::<String>();
+    let shown = squash(box_body);
+    if shown.is_empty() || detect::prompt_is_empty(box_body) {
+        return true;
+    }
+    let tail: String = shown.chars().rev().take(10).collect::<Vec<_>>().into_iter().rev().collect();
+    squash(report).contains(&tail)
+}
+
+/// Whether held keys can be shown where they'll land: plain text, Enter and
+/// pastes, and Backspace only over keys typed in this wake. Arrows, Home/End,
+/// Ctrl-A/E… or erasing into the draft move the cursor in ways we don't track.
+fn previewable(held: &[u8]) -> bool {
+    let mut typed = 0usize;
+    let mut i = 0;
+    while i < held.len() {
+        let rest = &held[i..];
+        if rest.starts_with(PASTE_START) || rest.starts_with(PASTE_END) {
+            i += PASTE_START.len();
+            continue;
+        }
+        if held[i] == 0x1b {
+            // Only Enter (kitty keyboard form) is fine among escape sequences.
+            let Some(e) = ENTERS.iter().find(|e| rest.starts_with(e)) else { return false };
+            typed += 1;
+            i += e.len();
+            continue;
+        }
+        match held[i] {
+            0x7f | 0x08 => {
+                if typed == 0 {
+                    return false;
+                }
+                typed -= 1;
+            }
+            b'\r' | b'\n' | b'\t' => typed += 1,
+            b if b < 0x20 => return false,
+            b if b & 0xc0 != 0x80 => typed += 1, // count characters, not UTF-8 continuation bytes
+            _ => {}
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Where typing would go in the agent's prompt box on this screen: the row of
-/// the lowest `❯` (Claude) or `›` (Codex) line, and the column after what is
+/// the lowest `❯` (Claude) or `›` (Codex) line, or the last line of a box that
+/// spans several (a multi-line or wrapped draft), and the column after what is
 /// typed there already. A dimmed or grey placeholder (`Try "…"`, `Ask Codex
 /// to do anything`) counts as empty.
 fn prompt_input_at(screen: &vt100::Screen) -> Option<(u16, u16)> {
@@ -1893,7 +2060,17 @@ fn prompt_input_at(screen: &vt100::Screen) -> Option<(u16, u16)> {
         screen.cell(r, c).is_some_and(|x| matches!(x.contents(), "❯" | "›"))
     })?;
     let symbol = (0..cols).find(|&c| screen.cell(row, c).is_some_and(|x| matches!(x.contents(), "❯" | "›")))?;
-    let start = symbol + 2;
+    let blank = |r: u16| (0..cols).all(|c| screen.cell(r, c).is_none_or(|x| x.contents().trim().is_empty()));
+    let rule = |r: u16| (0..cols).filter_map(|c| screen.cell(r, c)).filter(|x| !x.contents().trim().is_empty()).all(|x| x.contents() == "─") && !blank(r);
+    // Claude's box can span several rows (a multi-line or wrapped draft):
+    // typing goes at the end of its last row, above the bottom rule. Codex's
+    // footer follows its prompt row directly, so stay on that row.
+    let is_claude = screen.cell(row, symbol).is_some_and(|x| x.contents() == "❯");
+    let mut last = row;
+    while is_claude && last + 1 < rows && !rule(last + 1) && !blank(last + 1) {
+        last += 1;
+    }
+    let (row, start) = if last == row { (row, symbol + 2) } else { (last, 0) };
     let faint = |c: u16| {
         screen.cell(row, c).is_some_and(|x| {
             x.dim() || matches!(x.fgcolor(), vt100::Color::Idx(8 | 240..=250)) || matches!(x.fgcolor(), vt100::Color::Rgb(r, g, b) if r == g && g == b && r < 0xc0)
@@ -2072,6 +2249,30 @@ mod tests {
         assert_eq!(at("• ok\r\n\r\n› \x1b[38;5;244mAsk Codex to do anything\x1b[0m\r\n"), Some((2, 2)));
         // No prompt on screen.
         assert_eq!(at("just text\r\nmore"), None);
+        // A two-line draft: typing goes after the second line, above the rule.
+        let two = "────────────\r\n❯ first line\r\n  second\r\n────────────\r\n  footer";
+        assert_eq!(at(two), Some((2, 8)));
+    }
+
+    #[test]
+    fn a_report_must_hold_what_the_box_shows() {
+        assert!(report_covers("reply with just: x", "❯ reply with just: x"));
+        assert!(report_covers("a long line that wraps", "❯ a long line\n  that wraps"));
+        assert!(!report_covers("", "❯ wkEnter reply with just: x")); // stale empty report
+        assert!(!report_covers("wkEnter rep", "❯ wkEnter reply with just: x")); // stale partial report
+        assert!(report_covers("", "❯ ")); // empty box
+        assert!(report_covers("", "❯ Try \"fix lint\"")); // placeholder
+    }
+
+    #[test]
+    fn previews_only_what_lands_where_shown() {
+        assert!(previewable(b"hello world"));
+        assert!(previewable(b"ab\x7fc")); // backspace over our own key
+        assert!(previewable(b"x\r") && previewable("é".as_bytes()));
+        assert!(previewable(b"\x1b[200~pasted\x1b[201~"));
+        assert!(!previewable(b"\x7fQ")); // erases into the draft
+        assert!(!previewable(b"\x1b[D\x1b[DZ")); // arrows move the cursor
+        assert!(!previewable(b"\x01x")); // Ctrl-A
     }
 
     #[test]

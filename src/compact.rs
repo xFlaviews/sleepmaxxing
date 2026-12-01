@@ -118,6 +118,32 @@ fn home() -> PathBuf {
 }
 
 /// Claude's state file, where it caches its feature flags.
+/// Whether Claude trusts `dir` for good: it or a parent is a project in
+/// ~/.claude.json with its trust dialog accepted. ("Yes, for this session"
+/// only isn't saved, so a resume would ask again.)
+pub fn claude_trusts(dir: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Project {
+        #[serde(rename = "hasTrustDialogAccepted", default)]
+        trusted: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct ClaudeJson {
+        #[serde(default)]
+        projects: std::collections::HashMap<String, Project>,
+    }
+    let Ok(file) = File::open(claude_json()) else { return false };
+    let Ok(cfg) = serde_json::from_reader::<_, ClaudeJson>(std::io::BufReader::new(file)) else { return false };
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    // Claude trusts per git repository: a trusted folder above the dir's
+    // repository doesn't cover it ("trusting it trusts that whole repository").
+    let repo = dir.ancestors().find(|a| a.join(".git").exists()).map(Path::to_path_buf);
+    cfg.projects.iter().any(|(p, v)| {
+        let p = std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+        v.trusted && dir.starts_with(&p) && repo.as_ref().is_none_or(|r| p.starts_with(r))
+    })
+}
+
 fn claude_json() -> PathBuf {
     match config_dir() {
         Some(dir) => dir.join(".claude.json"),

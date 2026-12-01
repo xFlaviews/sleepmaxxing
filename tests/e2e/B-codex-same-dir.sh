@@ -43,10 +43,16 @@ end=$((SECONDS + 60)); until [ -f "$WORK/a.txt" ] || [ $SECONDS -ge $end ]; do s
 [ -f "$WORK/a.txt" ] && pass "A's command completed (a.txt)" || fail "A's work was killed: a.txt never written"
 sa=$(st b-cxA '.session_id // ""'); sb=$(st b-cxB '.session_id // ""')
 say "after A's turn: A tracks '$sa', B tracks '$sb'"
-[ "$sa" != "$sb" ] && pass "A and B track different conversations" || fail "A tracks B's conversation $sb"
+# Since round 3 two wrapped Codex sessions in one directory both clear their
+# ids on purpose (ambiguous, never sleep): an empty id is the expected answer.
+if [ -z "$sa" ]; then pass "A has no id (ambiguous by design), held_by=$(st b-cxA '.held_by // "-"')"
+elif [ "$sa" != "$sb" ]; then pass "A and B track different conversations"
+else fail "A tracks B's conversation $sb"; fi
 ida=$(ls -t ~/.codex/sessions/*/*/*/*.jsonl | head -20 | while read -r f; do head -1 "$f" | /usr/bin/grep -q "\"cwd\":\"$WORK\"" && /usr/bin/grep -q 'ALPHA\|a-done' "$f" && head -1 "$f" | jq -r .payload.id && break; done)
 say "A's real conversation id (file containing ALPHA): $ida"
-[ -n "$ida" ] && [ "$sa" = "$ida" ] && pass "A's wrapper tracks A's real conversation" || fail "A's wrapper tracks '$sa', A's real conversation is '$ida'"
+if [ -z "$sa" ]; then :
+elif [ -n "$ida" ] && [ "$sa" = "$ida" ]; then pass "A's wrapper tracks A's real conversation"
+else fail "A's wrapper tracks '$sa', A's real conversation is '$ida'"; fi
 
 # Make A sleep and wake it: which conversation comes back?
 wait_asleep b-cxA $((IDLE + 60)) || smx sleep "$(wrapper b-cxA)" >/dev/null

@@ -9,6 +9,7 @@
 # Before the cycles: wrapper CPU% awake-idle and asleep over SMX_IDLE_CPU_SECS.
 # Every SMX_PROMPT_EVERY cycles a tiny prompt keeps the session real.
 #
+# SMX_ID=<claude session id> resumes that conversation instead of starting one.
 # Env: SMX_AGENT=claude|codex (default claude)  SMX_CYCLES (40 claude / 15 codex)
 #      SMX_CPU_SECS (30)  SMX_IDLE_CPU_SECS (120)  SMX_PROMPT_EVERY (5)
 # CI-sized: SMX_CYCLES=3 SMX_CPU_SECS=5 SMX_IDLE_CPU_SECS=10
@@ -33,7 +34,7 @@ if [ "$AGENT" = codex ]; then
   answered() { codex_answered s1; }
   ready() { pane_has s1 '›|context left|% left'; }
 else
-  W=$(start_agent s1 "$BIN" run --dangerously-skip-permissions) || die "wrapper never registered"
+  W=$(start_agent s1 "$BIN" run --dangerously-skip-permissions ${SMX_ID:+--resume $SMX_ID}) || die "wrapper never registered"
   answered() { claude_answered s1; }
   ready() { claude_ready s1; }
 fi
@@ -75,7 +76,7 @@ force_wake() {
 }
 
 FIRST_RSS=""; FIRST_FDS=""; FIRST_RT=""
-MAX_CPU=0; LEAKS=0; ZOMB=0; SLEEP_FAILS=0; WAKE_FAILS=0; PROMPT_FAILS=0
+MAX_CPU=0; MAXRSS=0; HANDOVER=0; BADNAME=0; LEAKS=0; ZOMB=0; SLEEP_FAILS=0; WAKE_FAILS=0; PROMPT_FAILS=0
 for c in $(seq 1 "$CYCLES"); do
   prompted=0
   if [ "$c" -gt 1 ] && [ $((c % EVERY)) -eq 0 ]; then
@@ -98,7 +99,10 @@ for c in $(seq 1 "$CYCLES"); do
   ENVLEFT="$(env_pids "$W" | tr '\n' ' ')"
   Z=$(zombies_under "$W")
   RSS=$(rss_of "$W"); read -r AS_KB _ < <(tree_rss "$W")
-  FDS=$(fd_count "$W"); RTF=$(rt_files)
+  FDS=$(fd_count "$W"); RTF=$(rt_files); AJ=$(asleep_files)
+  [ "$AJ" != 0 ] && { HANDOVER=$((HANDOVER + 1)); note "cycle $c: $AJ *.asleep.json in the runtime dir"; }
+  case "$(cmd_of "$W")" in "$AGENT"*) ;; *) BADNAME=$((BADNAME + 1)); note "cycle $c: asleep process is '$(cmd_of "$W")'";; esac
+  [ "$RSS" -gt "$MAXRSS" ] && MAXRSS=$RSS
   CPU=$(cpu_pct "$W" "$CPU_SECS")
   [ -z "$FIRST_RSS" ] && { FIRST_RSS=$RSS; FIRST_FDS=$FDS; FIRST_RT=$RTF; }
   if [ "$c" = 1 ] && [ "$IDLE_CPU_SECS" -gt "$CPU_SECS" ]; then
@@ -138,6 +142,10 @@ check "no agent/MCP process outlives a sleep (cycles with leftovers: $LEAKS)" [ 
 check "no zombies under the wrapper (cycles with zombies: $ZOMB)" [ "$ZOMB" = 0 ]
 check "wrapper RSS asleep does not grow: first ${FIRST_RSS} KB, last ${LAST_RSS} KB (allow +2 MB)" \
   [ "$(( ${LAST_RSS:-0} - ${FIRST_RSS:-0} ))" -le 2048 ]
+# Since the sleep re-exec, an asleep wrapper is a fresh process (~2.6 MB).
+check "wrapper RSS asleep stays light in every cycle (max ${MAXRSS} KB < 4096 KB)" [ "$MAXRSS" -lt 4096 ]
+check "no sleep hand-over file left behind (cycles with one: $HANDOVER)" [ "$HANDOVER" = 0 ]
+check "asleep process keeps the agent's name (cycles misnamed: $BADNAME)" [ "$BADNAME" = 0 ]
 check "wrapper fds asleep do not grow: first $FIRST_FDS, last $LAST_FDS" [ "${LAST_FDS:-0}" -le "$(( ${FIRST_FDS:-0} + 1 ))" ]
 check "runtime dir files do not accumulate: first $FIRST_RT, last $LAST_RT" [ "${LAST_RT:-0}" -le "${FIRST_RT:-0}" ]
 check "asleep wrapper CPU per 30 s window max ${MAX_CPU}% < 0.5%" awk -v c="$MAX_CPU" 'BEGIN { exit !(c < 0.5) }'

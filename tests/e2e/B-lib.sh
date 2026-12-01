@@ -44,10 +44,12 @@ start() {
 }
 
 wpid() { t display -p -t "$1" '#{pane_pid}'; }  # shell; the wrapper is its child
-# The wrapper pid: the sleepmaxxing process under the pane shell.
+# The wrapper pid: the process under the pane shell that isn't the trailing
+# `sleep 600`. Not matched by name: asleep (and after a wake) the wrapper
+# re-execs as `claude <args>` / `codex <args>` with the same pid.
 wrapper() {
     local sh; sh=$(wpid "$1")
-    /bin/ps -axo pid=,ppid=,command= | awk -v p="$sh" '$2==p && /sleepmaxxing/ {print $1; exit}'
+    /bin/ps -axo pid=,ppid=,command= | awk -v p="$sh" '$2==p && $2!="" && $3!="sleep" {print $1; exit}'
 }
 screen() { t capture-pane -p -t "$1"; }
 send() { t send-keys -t "$1" -l "$2"; sleep 1; t send-keys -t "$1" Enter; }

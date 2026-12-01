@@ -5,6 +5,7 @@
 # that dropped `__asleep <file>` killed every tab that fell asleep after it.)
 #
 #   OLD_REV=<git rev of the old build>  (default: d6d4878, the last `__asleep` one)
+#   OLD_BIN=<old binary>               (instead of building OLD_REV)
 #   SMX_BIN=<new build>                 (default: target/release/sleepmaxxing)
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,13 +14,17 @@ OLD_REV=${OLD_REV:-d6d4878}
 NEW=${SMX_BIN:-$REPO/target/release/sleepmaxxing}
 WORK=${SMX_E2E_WORKDIR:-$HOME/smx-e2e-work}/D
 SCR=$(mktemp -d); TMUX_L=smx-upgrade
-trap 'tmux -L $TMUX_L kill-server 2>/dev/null; git -C "$REPO" worktree remove --force "$SCR/wt" 2>/dev/null; rm -rf "$SCR"' EXIT
+trap 'tmux -L $TMUX_L kill-server 2>/dev/null; [ -d "$SCR/wt" ] && git -C "$REPO" worktree remove --force "$SCR/wt" 2>/dev/null; rm -rf "$SCR"' EXIT
 fail=0; pass() { echo "PASS  $*"; }; bad() { echo "FAIL  $*"; fail=1; }
 
-git -C "$REPO" worktree add -q "$SCR/wt" "$OLD_REV"
-(cd "$SCR/wt" && cargo build --release -q)
 mkdir -p "$SCR/bin" "$SCR/cfg/sleepmaxxing" "$WORK"
-cp "$SCR/wt/target/release/sleepmaxxing" "$SCR/bin/sleepmaxxing"
+if [ -n "${OLD_BIN:-}" ]; then
+  cp "$OLD_BIN" "$SCR/bin/sleepmaxxing"
+else
+  git -C "$REPO" worktree add -q "$SCR/wt" "$OLD_REV"
+  (cd "$SCR/wt" && cargo build --release -q)
+  cp "$SCR/wt/target/release/sleepmaxxing" "$SCR/bin/sleepmaxxing"
+fi
 printf 'sleep_with_remote_control = true\n' > "$SCR/cfg/sleepmaxxing/config.toml"
 smx() { env XDG_CONFIG_HOME="$SCR/cfg" XDG_RUNTIME_DIR="$SCR/rt" "$SCR/bin/sleepmaxxing" "$@"; }
 asleep() { smx status --json | python3 -I -c 'import json,sys;d=json.load(sys.stdin);print("asleep" if d and d[0]["asleep"] else "awake" if d else "none")'; }

@@ -115,10 +115,12 @@ mb() { awk -v kb="$1" 'BEGIN { printf "%.1f", kb / 1024 }'; }
 
 # "pid:comm" for every descendant of $1 except itself; remembered for cleanup.
 snapshot_tree() {
-  local p out=""
+  local p c out=""
   for p in $(tree_pids "$1"); do
     [ "$p" = "$1" ] && continue
-    out="$out $p:$("$PS" -o comm= -p "$p" 2>/dev/null | awk -F/ '{print $NF}' | tr -d ' ')"
+    c="$("$PS" -o comm= -p "$p" 2>/dev/null | awk -F/ '{print $NF}' | tr -d ' ')"
+    # Gone already (a transient hook run): an empty name would match any dead pid later.
+    [ -n "$c" ] && out="$out $p:$c"
   done
   SEEN_PIDS="$SEEN_PIDS$out"
   echo "$out"
@@ -161,6 +163,11 @@ cpu_pct() {
   awk -v a="$a" -v b="$b" -v t="$2" 'BEGIN { printf "%.2f\n", (b - a) * 100 / t }'
 }
 rt_files() { ls -1 "$RTDIR" 2>/dev/null | wc -l | tr -d ' '; }
+# Sleep hand-over files (<pid>.asleep.json): the fresh process deletes its own
+# on start, so any left over is a leak (or a re-exec that never came up).
+asleep_files() { ls -1 "$RTDIR" 2>/dev/null | LC_ALL=C "$GREP" -c 'asleep\.json$' | tr -d ' '; }
+# The command line ps shows for a pid ("claude <args>" once re-executed).
+cmd_of() { "$PS" -o command= -p "$1" 2>/dev/null; }
 
 st_json() { "$BIN" status --json 2>/dev/null | jq -c --argjson pid "$1" '.[] | select(.pid == $pid)'; }
 # Not `// ""`: jq's alternative operator also replaces `false`.
