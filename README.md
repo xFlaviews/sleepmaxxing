@@ -62,7 +62,7 @@ Sessions already open keep running without it; `claude --resume` them once.
 |---|---|
 | **awake** | Claude, untouched. Every key and every byte pass straight through |
 | **asleep** | Claude's last screen, plus `💤 asleep · freed 1006 MB · any key wakes` bottom right |
-| **waking** | the same screen, with `✻ waking… ❯ <what you're typing>` |
+| **waking** | the same screen, with what you type already in the prompt box and `✻ waking…` in the corner |
 | **back** | Claude again, same conversation, your keys in the prompt |
 
 ## Safe by default

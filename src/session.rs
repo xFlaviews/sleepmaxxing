@@ -315,6 +315,9 @@ struct Waking {
     output: Vec<u8>,
     /// claude's screen is showing: it wanted something from the user first.
     revealed: bool,
+    /// Where typing goes in the frozen frame's prompt box (row, column), so
+    /// keys typed while it wakes show there instead of in the badge.
+    box_at: Option<(u16, u16)>,
 }
 
 pub struct Session {
@@ -1762,11 +1765,26 @@ impl Session {
         let cols = winsize().ws_col as usize;
         let held = self.waking.as_ref().map(|w| typed_preview(&w.held_input)).unwrap_or_default();
         if self.cfg.frozen_screen {
-            // The frame stays on the terminal; only the badge changes.
-            let tail: String = held.chars().rev().take(24).collect::<Vec<_>>().into_iter().rev().collect();
-            let badge = if tail.is_empty() { "✻ waking…".to_string() } else { format!("✻ waking… ❯ {tail}") };
+            // The frame stays on the terminal. What's typed shows in its
+            // prompt box, where it will land; without a box, in the badge.
             let ws = winsize();
-            out(format!("\x1b]0;⠂ {}\x07{}", self.status.title, badge_at(ws.ws_row, ws.ws_col, &badge)).as_bytes());
+            let box_at = self.waking.as_ref().and_then(|w| w.box_at).filter(|&(r, c)| r < ws.ws_row && c + 1 < ws.ws_col);
+            let mut s = format!("\x1b]0;⠂ {}\x07", self.status.title);
+            match box_at {
+                Some((row, col)) => {
+                    s.push_str(&badge_at(ws.ws_row, ws.ws_col, "✻ waking…"));
+                    let room = (ws.ws_col - col - 1) as usize;
+                    let skip = held.chars().count().saturating_sub(room);
+                    let shown: String = held.chars().skip(skip).collect();
+                    s.push_str(&format!("\x1b[{};{}H\x1b[0m\x1b[K{shown}\x1b[?25h", row + 1, col + 1));
+                }
+                None => {
+                    let tail: String = held.chars().rev().take(24).collect::<Vec<_>>().into_iter().rev().collect();
+                    let badge = if tail.is_empty() { "✻ waking…".to_string() } else { format!("✻ waking… ❯ {tail}") };
+                    s.push_str(&badge_at(ws.ws_row, ws.ws_col, &badge));
+                }
+            }
+            out(s.as_bytes());
             return;
         }
         let mut s = format!("\x1b]0;⠂ {}\x07\x1b[2J\x1b[H\r\n✻ Resuming session…\r\n", self.status.title);
@@ -1819,7 +1837,8 @@ impl Session {
             }
         }
         log(&format!("resume with {argv:?}"));
-        self.waking = Some(Waking { since: Instant::now(), starts_before, held_input, output: vec![], revealed: false });
+        let box_at = if self.cfg.frozen_screen { prompt_input_at(self.parser.screen()) } else { None };
+        self.waking = Some(Waking { since: Instant::now(), starts_before, held_input, output: vec![], revealed: false, box_at });
         self.draw_waking_screen();
         if let Err(e) = self.spawn(&argv, cwd.as_deref()) {
             self.waking = None;
@@ -1845,6 +1864,32 @@ fn codex_background_terminals(screen: &str) -> bool {
         l[..i].rsplit(|c: char| !c.is_ascii_digit()).next().is_some_and(|n| !n.is_empty() && n != "0")
             && l[i..].contains("running")
     })
+}
+
+/// Where typing would go in the agent's prompt box on this screen: the row of
+/// the lowest `❯` (Claude) or `›` (Codex) line, and the column after what is
+/// typed there already. A dimmed or grey placeholder (`Try "…"`, `Ask Codex
+/// to do anything`) counts as empty.
+fn prompt_input_at(screen: &vt100::Screen) -> Option<(u16, u16)> {
+    let (rows, cols) = screen.size();
+    let (rows, cols) = (rows.get(), cols.get());
+    let row = (0..rows).rev().find(|&r| {
+        let mut c = 0;
+        while c < cols && screen.cell(r, c).is_some_and(|x| x.contents().trim().is_empty()) {
+            c += 1;
+        }
+        screen.cell(r, c).is_some_and(|x| matches!(x.contents(), "❯" | "›"))
+    })?;
+    let symbol = (0..cols).find(|&c| screen.cell(row, c).is_some_and(|x| matches!(x.contents(), "❯" | "›")))?;
+    let start = symbol + 2;
+    let faint = |c: u16| {
+        screen.cell(row, c).is_some_and(|x| {
+            x.dim() || matches!(x.fgcolor(), vt100::Color::Idx(8 | 240..=250)) || matches!(x.fgcolor(), vt100::Color::Rgb(r, g, b) if r == g && g == b && r < 0xc0)
+        })
+    };
+    // The end of what's really typed: the last non-blank, non-faint cell.
+    let end = (start..cols).rev().find(|&c| screen.cell(row, c).is_some_and(|x| !x.contents().trim().is_empty()) && !faint(c));
+    Some((row, end.map_or(start, |e| e + 1).max(start)))
 }
 
 /// `text` in reverse video at the right end of the bottom row, padded so it
@@ -1997,6 +2042,24 @@ mod tests {
     fn only_bare_enter_ctrl_c_and_esc_just_wake() {
         assert!(only_wakes(b"\r") && only_wakes(b"\x03") && only_wakes(b"\x1b"));
         assert!(!only_wakes(b"a") && !only_wakes(b"\rx") && !only_wakes(b"\x1b[A"));
+    }
+
+    #[test]
+    fn finds_where_typing_goes_in_the_frozen_prompt() {
+        let at = |frame: &str| {
+            let mut p = vt100::Parser::new(nz(10), nz(40), 0);
+            p.process(frame.as_bytes());
+            prompt_input_at(p.screen())
+        };
+        // Claude: history prompt above, the box at row 4 with a draft.
+        let frame = "❯ old prompt\r\n⏺ answer\r\n\r\n────────────\r\n❯ draft text\r\n────────────\r\n  footer";
+        assert_eq!(at(frame), Some((4, 12)));
+        // An empty box with a dimmed placeholder: typing starts after `❯ `.
+        assert_eq!(at("x\r\n❯ \x1b[2mTry \"fix lint\"\x1b[0m\r\n"), Some((1, 2)));
+        // Codex: `›` with a grey placeholder.
+        assert_eq!(at("• ok\r\n\r\n› \x1b[38;5;244mAsk Codex to do anything\x1b[0m\r\n"), Some((2, 2)));
+        // No prompt on screen.
+        assert_eq!(at("just text\r\nmore"), None);
     }
 
     #[test]
