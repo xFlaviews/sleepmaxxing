@@ -70,9 +70,13 @@ struct CodexEnter {
 /// Turn off the terminal modes claude may have left on: kitty keyboard,
 /// bracketed paste, mouse and focus reporting, alternate screen; show the cursor.
 const RESET_MODES: &str = "\x1b[<u\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?1049l\x1b[?25h\x1b[0m";
-/// The modes while asleep: plain keys, but pastes stay bracketed, so a
-/// multi-line paste is one paste and its newlines don't each submit.
-const SLEEP_MODES: &str = "\x1b[<u\x1b[?2004h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?1049l\x1b[?25h\x1b[0m";
+/// The modes while asleep: plain keys, but pastes stay bracketed (a
+/// multi-line paste is one paste, its newlines don't each submit). The frame
+/// sits on the alternate screen, as the agent's own UI did, so the shell's
+/// screen and scrollback stay untouched; mouse reports (SGR) are on so a
+/// scroll of the wheel can wake it.
+// Mouse modes exclude each other: turning 1002/1003 off after 1000 turns it off too.
+const SLEEP_MODES: &str = "\x1b[<u\x1b[?1049h\x1b[?2004h\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1000h\x1b[?1006h\x1b[?25h\x1b[0m";
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 
@@ -100,6 +104,34 @@ fn without_cursor_reports(data: &[u8]) -> Vec<u8> {
         i += 1;
     }
     out
+}
+
+/// Input without mouse reports (SGR `ESC [ < b ; x ; y M/m`, or X10
+/// `ESC [ M b x y`), and whether any of them was the scroll wheel.
+fn split_mouse(data: &[u8]) -> (Vec<u8>, bool) {
+    let (mut out, mut wheel) = (Vec::with_capacity(data.len()), false);
+    let mut i = 0;
+    while i < data.len() {
+        let rest = &data[i..];
+        if rest.starts_with(b"\x1b[<") {
+            let end = rest.iter().position(|b| *b == b'M' || *b == b'm');
+            if let Some(e) = end
+                && rest[3..e].iter().all(|b| b.is_ascii_digit() || *b == b';')
+            {
+                let button: u32 = std::str::from_utf8(&rest[3..e]).ok().and_then(|s| s.split(';').next()?.parse().ok()).unwrap_or(0);
+                wheel |= button & 64 != 0;
+                i += e + 1;
+                continue;
+            }
+        } else if rest.starts_with(b"\x1b[M") && rest.len() >= 6 {
+            wheel |= rest[3].wrapping_sub(32) & 64 != 0;
+            i += 6;
+            continue;
+        }
+        out.push(data[i]);
+        i += 1;
+    }
+    (out, wheel)
 }
 
 /// Whether input holds text that could sit unsent in a prompt: printable
@@ -680,11 +712,9 @@ impl Session {
     }
 
     fn finish(&mut self, code: i32) -> i32 {
+        // Leaving the alternate screen takes the frozen frame away with it and
+        // brings back the shell's screen as it was.
         out(RESET_MODES.as_bytes());
-        if self.asleep || self.waking.as_ref().is_some_and(|w| !w.revealed) {
-            // The frozen frame stays; the shell's prompt goes below it.
-            out(format!("\x1b[{};1H\r\n", winsize().ws_row).as_bytes());
-        }
         self.cooked_mode();
         crate::state::cleanup(self.me);
         code
@@ -788,21 +818,26 @@ impl Session {
 
     fn on_input(&mut self, data: &[u8]) {
         if self.asleep {
-            let keys = without_terminal_reports(data);
+            let (keys, wheel) = split_mouse(&without_terminal_reports(data));
             if keys == b"\x1a" {
                 self.stop_self(); // Ctrl-Z: back to the shell, still asleep
             } else if !keys.is_empty() {
                 self.wake(if only_wakes(&keys) { vec![] } else { keys });
+            } else if wheel {
+                // Scrolling means reading the conversation, which only the
+                // agent can show; a click (focusing the tab) doesn't wake it.
+                self.wake(vec![]);
             }
         } else if let Some(w) = &mut self.waking
             && !w.revealed {
-            // Replies to an old process's queries are no use to the new one.
-            w.held_input.extend_from_slice(&without_terminal_reports(data));
+            // Replies to an old process's queries, and mouse events aimed at
+            // the frozen frame, are no use to the new one.
+            w.held_input.extend_from_slice(&split_mouse(&without_terminal_reports(data)).0);
             self.draw_waking_screen();
         } else if let Some(child) = &self.child {
             if child.stopping_since.is_some() {
                 // Too late for this process: hold them for the next one.
-                self.pending_input.extend_from_slice(&without_terminal_reports(data));
+                self.pending_input.extend_from_slice(&split_mouse(&without_terminal_reports(data)).0);
                 return;
             }
             write_all(child.master.as_raw_fd(), data);
@@ -828,8 +863,8 @@ impl Session {
     /// Stop ourselves (Ctrl-Z while asleep, or a SIGTSTP from outside): give
     /// the shell a sane terminal, and on `fg` take it back and redraw.
     fn stop_self(&mut self) {
-        let rows = winsize().ws_row;
-        out(format!("{RESET_MODES}\x1b[{rows};1H\r\n").as_bytes());
+        // Leaving the alternate screen gives the shell back its own screen.
+        out(RESET_MODES.as_bytes());
         self.cooked_mode();
         let _ = kill(Pid::from_raw(std::process::id() as i32), Signal::SIGSTOP);
         // Continued by `fg`.
@@ -1958,6 +1993,22 @@ mod tests {
     fn only_bare_enter_ctrl_c_and_esc_just_wake() {
         assert!(only_wakes(b"\r") && only_wakes(b"\x03") && only_wakes(b"\x1b"));
         assert!(!only_wakes(b"a") && !only_wakes(b"\rx") && !only_wakes(b"\x1b[A"));
+    }
+
+    #[test]
+    fn the_wheel_wakes_and_clicks_do_not() {
+        // SGR: wheel up (64), wheel down (65), left press and release (0).
+        assert_eq!(split_mouse(b"\x1b[<64;10;5M"), (vec![], true));
+        assert_eq!(split_mouse(b"\x1b[<65;1;1M"), (vec![], true));
+        assert_eq!(split_mouse(b"\x1b[<0;10;5M\x1b[<0;10;5m"), (vec![], false));
+        // Keys around a report stay; X10 wheel (64 + 32 = 96 = '`').
+        assert_eq!(split_mouse(b"a\x1b[<0;3;4Mb"), (b"ab".to_vec(), false));
+        assert_eq!(split_mouse(b"\x1b[M`!!"), (vec![], true));
+        // Not a mouse report: left alone.
+        assert_eq!(split_mouse(b"\x1b[A"), (b"\x1b[A".to_vec(), false));
+        // Asleep, wheel reports must stay on: nothing after 1000h may turn them off.
+        let after = &SLEEP_MODES[SLEEP_MODES.find("?1000h").unwrap()..];
+        assert!(!after.contains("?1000l") && !after.contains("?1002l") && !after.contains("?1003l"));
     }
 
     #[test]

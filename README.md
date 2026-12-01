@@ -195,10 +195,12 @@ within the hour the prompt cache is still warm.
 **Messages from other sessions?** A sleeping session can't receive them;
 they wait until you wake it.
 
-**What wakes it?** Any key. Enter, Esc or Ctrl-C only wake it (they would
-send or clear your draft otherwise); other keys wake it and land in the
-prompt. A paste lands as one paste. Ctrl-Z takes you back to the shell and
-leaves it asleep.
+**What wakes it?** Any key, or scrolling the mouse wheel (the conversation
+can only be scrolled by the agent itself). Clicking or switching to the tab
+doesn't, so you can look through your tabs. Enter, Esc or Ctrl-C only wake it
+(they would send or clear your draft otherwise); other keys wake it and land
+in the prompt. A paste lands as one paste. Ctrl-Z takes you back to the shell
+and leaves it asleep.
 
 **Windows?** Not yet.
 
