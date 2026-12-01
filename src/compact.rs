@@ -207,6 +207,12 @@ fn parse_tail(text: &str) -> Option<LastRequest> {
     let mut last: Option<LastRequest> = None;
     let mut one_hour = false;
     for line in text.lines() {
+        // Only Claude's replies and compaction markers matter. Parsing every
+        // line (tool lists, attachments of 200 KB) into a Value left the
+        // sleeping wrapper several MB bigger.
+        if !line.contains("\"type\":\"assistant\"") && !line.contains("compact_boundary") {
+            continue;
+        }
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
         let at = v["timestamp"].as_str().and_then(parse_time);
         if v["type"] == "system" && v["subtype"] == "compact_boundary" {
