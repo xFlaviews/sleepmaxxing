@@ -69,6 +69,9 @@ jobs:
         with:
           path: artifacts
       - name: Publish platform packages, then the main package
+        # Skipped until the NPM_TOKEN secret exists, so a release still
+        # produces the GitHub binaries.
+        if: env.NODE_AUTH_TOKEN != ''
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
