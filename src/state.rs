@@ -199,12 +199,14 @@ impl Status {
             .filter(|e| {
                 let name = e.file_name();
                 let name = name.to_string_lossy();
-                name.ends_with(".json") && !name.ends_with(".hooks.json")
+                // <pid>.json only: not the hooks state or a sleep hand-over.
+                name.ends_with(".json") && !name.ends_with(".hooks.json") && !name.ends_with(".asleep.json")
             })
             .filter_map(|e| fs::read_to_string(e.path()).ok())
             .filter_map(|s| serde_json::from_str::<Status>(&s).ok())
             .filter(|s| {
-                let alive = nix::sys::signal::kill(nix::unistd::Pid::from_raw(s.pid as i32), None).is_ok();
+                // pid 0 would ask about our own process group: never a session.
+                let alive = s.pid > 0 && nix::sys::signal::kill(nix::unistd::Pid::from_raw(s.pid as i32), None).is_ok();
                 if !alive {
                     cleanup(s.pid); // a wrapper killed with -9 never cleaned up
                 }
@@ -286,4 +288,5 @@ pub fn cleanup(pid: u32) {
     let _ = fs::remove_file(crate::pi::PiState::path(pid));
     let _ = fs::remove_file(crate::draft::out_path(pid));
     let _ = fs::remove_file(crate::draft::in_path(pid));
+    let _ = fs::remove_file(runtime_dir().join(format!("{pid}.asleep.json")));
 }
