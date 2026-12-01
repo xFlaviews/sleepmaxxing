@@ -153,8 +153,8 @@ When the session has been idle long enough and nothing holds it, it stops
 Claude (the conversation is already saved on disk) and draws the copy back
 with the badge. Claude's MCP servers stop with it. The wrapper then restarts
 itself as a fresh process (same pid, same terminal) holding only the screen
-and what to resume: about 2.6 MB. Your first key runs `claude --resume <id>`
-underneath.
+and what to resume: about 2.6 MB on macOS, 4 MB on Linux. Your first key runs
+`claude --resume <id>` underneath.
 
 Ctrl+Z, `fg`, resizing, tmux, SSH and `claude -p` all work as usual.
 

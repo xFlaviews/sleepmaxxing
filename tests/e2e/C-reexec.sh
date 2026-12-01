@@ -157,7 +157,9 @@ for c in "${CASES[@]}"; do
     check "$c: asleep" [ "$(fst "$W" asleep)" = True ]
     check "$c: same pid, re-exec'd as 'codex <original args>'" reexecd "$W"
     rss1=$(/bin/ps -o rss= -p "$W"); note "RSS awake ${rss0} KB, asleep ${rss1} KB"
-    check "$c: asleep RSS < 4 MB" [ "$rss1" -lt 4096 ]
+    # A minimal process: ~2.6 MB on macOS, ~4 MB on Linux (glibc).
+    lim=4096; [ "$(uname)" = Linux ] && lim=6144
+    check "$c: asleep RSS < $((lim / 1024)) MB" [ "$rss1" -lt "$lim" ]
     check "$c: hand-over file removed" sh -c "! ls $RT/sleepmaxxing/$W.asleep.json 2>/dev/null"
     check "$c: badge on the bottom row" badge_bottom "$s"
     check "$c: alt screen + mouse on while asleep" [ "$(T display -p -t "$s" '#{alternate_on} #{mouse_standard_flag}')" = "1 1" ]
