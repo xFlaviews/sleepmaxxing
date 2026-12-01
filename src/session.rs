@@ -58,6 +58,10 @@ const BURST_GAP: Duration = Duration::from_secs(5);
 const KILL_GRACE: Duration = Duration::from_secs(15);
 /// How long a resumed agent has to put the draft back before it is pasted.
 const DRAFT_WAIT: Duration = Duration::from_secs(8);
+/// How often an awake session samples its tree's RSS, and how long a sample
+/// counts toward the "freed N MB" figure.
+const RSS_SAMPLE_EVERY: Duration = Duration::from_secs(30);
+const RSS_PEAK_KEEP: Duration = Duration::from_secs(120);
 /// A replayed Enter for a resumed Codex: not before this long after the text...
 const CODEX_ENTER_MIN: Duration = Duration::from_secs(2);
 /// ...and this long after it last looked busy or still resuming...
@@ -384,6 +388,10 @@ pub struct Session {
     pending_input: Vec<u8>,
     /// Codex: a replayed Enter (and what followed it) waiting for Codex to settle.
     codex_enter: Option<CodexEnter>,
+    /// The awake tree's largest recent RSS (when, KB), for the badge's figure;
+    /// and when it was last sampled.
+    rss_peak: (Instant, u64),
+    rss_sampled: Instant,
     /// When the user last typed text (not just Esc, arrows or Ctrl-C): for
     /// Codex, what could be unsent in its prompt.
     last_text_at: f64,
@@ -641,6 +649,8 @@ impl Session {
             bg_seen: 0.0,
             pending_input: vec![],
             codex_enter: None,
+            rss_peak: (Instant::now(), 0),
+            rss_sampled: Instant::now(),
             last_text_at: 0.0,
         })
     }
@@ -1320,6 +1330,20 @@ impl Session {
         }
     }
 
+    /// Every RSS_SAMPLE_EVERY while awake, note the agent tree's RSS; keep the
+    /// largest of the last RSS_PEAK_KEEP.
+    fn sample_rss(&mut self) {
+        if self.rss_sampled.elapsed() < RSS_SAMPLE_EVERY {
+            return;
+        }
+        self.rss_sampled = Instant::now();
+        let Some(pid) = self.child.as_ref().map(|c| c.pid) else { return };
+        let kb = tree_rss_kb(pid);
+        if kb >= self.rss_peak.1 || self.rss_peak.0.elapsed() >= RSS_PEAK_KEEP {
+            self.rss_peak = (Instant::now(), kb);
+        }
+    }
+
     /// Send a held Enter to a resumed Codex once it has settled: shown neither
     /// "Resuming session" nor its busy hint for a while.
     fn drive_codex_enter(&mut self) {
@@ -1365,6 +1389,7 @@ impl Session {
         if self.child.is_none() {
             return;
         }
+        self.sample_rss();
         if let Some(c) = &mut self.child
             && c.claude.is_none()
         {
@@ -1748,7 +1773,10 @@ impl Session {
             return;
         }
         let pid = child.pid;
-        self.status.freed_kb = tree_rss_kb(pid);
+        // One sample taken while the agent stops can miss an MCP server
+        // that is restarting; take the largest recent one too.
+        let recent = if self.rss_peak.0.elapsed() < RSS_PEAK_KEEP { self.rss_peak.1 } else { 0 };
+        self.status.freed_kb = tree_rss_kb(pid).max(recent);
         self.draft = if self.cfg.sleep_with_draft { self.last_draft() } else { None };
         // A report older than the last key can hold text since deleted (held_by
         // let it sleep because the box on screen is empty): don't bring it back.

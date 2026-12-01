@@ -302,7 +302,7 @@ for c in "${CASES[@]}"; do
     T send-keys -t "$s" "b"; sleep 0.3; T send-keys -t "$s" Enter; sleep 3
     check "$c: keys reach the agent after fg" sh -c "tmux -L smx-C2 capture-pane -p -t $s | grep -q 'got: \[b\]'"
     kill -TSTP "$W"; sleep 1; T send-keys -t "$s" fg Enter; sleep 2
-    check "$c: external TSTP/fg after the re-exec: raw again" sh -c "stty -a -f \$(tmux -L smx-C2 display -p -t $s '#{pane_tty}') | grep -q -- '-icanon'"
+    check "$c: external TSTP/fg after the re-exec: raw again" sh -c "stty -a < \$(tmux -L smx-C2 display -p -t $s '#{pane_tty}') | grep -q -- '-icanon'"
     fsleep "$W"; fwait_asleep "$W" 10
     check "$c: sleeps again after all that" reexecd "$W"
     kill -TERM "$W"; wait_gone 10 "$W"; after_exit "$s" "$c" ;;

@@ -35,3 +35,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: shellcheck install.sh
+
+  # The wrapper end to end (PTY, sleep, re-exec, wake, signals, terminal
+  # state) against a fake agent: no Claude or Codex login needed. The
+  # signal-timing cases use macOS kqueue, so they run locally only.
+  e2e-fake-agent:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq tmux
+      - if: runner.os == 'macOS'
+        run: brew install tmux
+      - run: cargo build --release --locked
+      - name: C-reexec (fake codex)
+        env:
+          SMX_E2E_WORKDIR: ${{ runner.temp }}/smx-work
+        run: |
+          mkdir -p "$SMX_E2E_WORKDIR"
+          tests/e2e/C-reexec.sh base winch-storm resize@0 rt-readonly handover-gone exe-gone exe-noexec self-upgrade tstp-fg mouse shim
