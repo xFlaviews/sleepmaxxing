@@ -96,6 +96,7 @@ fn main() {
             "pi" => pi_shim(tail),
             "codex" => codex_shim(tail),
             "__pty-leader" if !tail.is_empty() => Ok(leader::run(&tail[0], &tail[1..])),
+            "__asleep" if tail.len() == 1 => session::Session::resume_asleep(Path::new(&tail[0])),
             "__migrate-later" if tail.len() == 1 => Ok(migrate::run_later(&tail[0])),
             "__detect" => {
                 // Debug: classify a screen read from stdin; optional window title arg.

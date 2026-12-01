@@ -344,6 +344,55 @@ pub struct Session {
     last_text_at: f64,
 }
 
+/// What a sleeping session hands to the fresh process it becomes.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct AsleepState {
+    agent: String,
+    real: PathBuf,
+    args: Vec<String>,
+    termios: Vec<u8>,
+    screen: Vec<u8>,
+    rows: u16,
+    cols: u16,
+    title: String,
+    track_timers: bool,
+    status: Status,
+    compact_plan: Option<compact::Plan>,
+    compacted_at: Option<f64>,
+    resume_mode: Option<String>,
+    pi_resume: Option<(String, PathBuf)>,
+    draft: Option<String>,
+    codex_session: Option<(PathBuf, String)>,
+    codex_ambiguous: bool,
+    last_input_at: f64,
+    last_text_at: f64,
+    compact_seen: f64,
+    pi_seen_event: f64,
+    codex_seen_event: f64,
+}
+
+impl AsleepState {
+    fn path(pid: u32) -> PathBuf {
+        crate::state::runtime_dir().join(format!("{pid}.asleep.json"))
+    }
+}
+
+/// The terminal settings to restore on exit, as bytes for the next process.
+fn termios_bytes(t: &Termios) -> Vec<u8> {
+    let raw: libc::termios = t.clone().into();
+    unsafe { std::slice::from_raw_parts((&raw as *const libc::termios).cast::<u8>(), std::mem::size_of::<libc::termios>()) }.to_vec()
+}
+
+fn termios_from_bytes(b: &[u8]) -> Option<Termios> {
+    if b.len() != std::mem::size_of::<libc::termios>() {
+        return None;
+    }
+    let mut raw: libc::termios = unsafe { std::mem::zeroed() };
+    unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), (&mut raw as *mut libc::termios).cast::<u8>(), b.len()) };
+    Some(Termios::from(raw))
+}
+
 fn stdin() -> BorrowedFd<'static> {
     unsafe { BorrowedFd::borrow_raw(0) }
 }
@@ -627,6 +676,10 @@ impl Session {
             return Err(e);
         }
         let code = self.event_loop(&signals);
+        Ok(self.finish(code))
+    }
+
+    fn finish(&mut self, code: i32) -> i32 {
         out(RESET_MODES.as_bytes());
         if self.asleep || self.waking.as_ref().is_some_and(|w| !w.revealed) {
             // The frozen frame stays; the shell's prompt goes below it.
@@ -634,7 +687,7 @@ impl Session {
         }
         self.cooked_mode();
         crate::state::cleanup(self.me);
-        Ok(code)
+        code
     }
 
     fn event_loop(&mut self, signals: &Signals) -> i32 {
@@ -870,8 +923,99 @@ impl Session {
         if !pending.is_empty() {
             log(&format!("{} bytes typed while going to sleep; waking", pending.len()));
             self.wake(if only_wakes(&pending) { vec![] } else { pending });
+        } else {
+            self.sleep_light();
         }
         None
+    }
+
+    /// Become a fresh copy of ourselves to sleep in: same pid, same terminal,
+    /// with only what a sleeping session needs (the screen, what to resume).
+    /// The heap the awake wrapper built up (the agent's screen updates, files
+    /// read to plan the sleep) goes away, so a sleeping tab holds ~3 MB.
+    /// If exec fails we just stay as we are.
+    fn sleep_light(&mut self) {
+        if std::env::var_os("SLEEPMAXXING_NO_REEXEC").is_some() || self.compactor.is_some() {
+            return;
+        }
+        let screen = self.parser.screen();
+        let (rows, cols) = screen.size();
+        let state = AsleepState {
+            agent: self.agent.name().into(),
+            real: self.real.clone(),
+            args: self.args.clone(),
+            termios: termios_bytes(&self.orig_termios),
+            screen: screen.contents_formatted().into_bytes(),
+            rows: rows.get(),
+            cols: cols.get(),
+            title: self.parser.callbacks().title.clone(),
+            track_timers: self.track_timers,
+            status: self.status.clone(),
+            compact_plan: self.compact_plan.clone(),
+            compacted_at: self.compacted_at,
+            resume_mode: self.resume_mode.clone(),
+            pi_resume: self.pi_resume.clone(),
+            draft: self.draft.clone(),
+            codex_session: self.codex_session.clone(),
+            codex_ambiguous: self.codex_ambiguous,
+            last_input_at: self.last_input_at,
+            last_text_at: self.last_text_at,
+            compact_seen: self.compact_seen,
+            pi_seen_event: self.pi_seen_event,
+            codex_seen_event: self.codex_seen_event,
+        };
+        let path = AsleepState::path(self.me);
+        let Ok(json) = serde_json::to_vec(&state) else { return };
+        crate::state::write_atomic(&path, &json);
+        let err = crate::retry::exec(Command::new(&self.exe).arg0("sleepmaxxing").arg("__asleep").arg(&path));
+        log(&format!("re-exec to sleep light failed, sleeping as is: {err}"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The other half of sleep_light: pick up a sleeping session in a fresh
+    /// process and wait for a key.
+    pub fn resume_asleep(path: &std::path::Path) -> Result<i32> {
+        let st: AsleepState = serde_json::from_slice(&std::fs::read(path)?)?;
+        let _ = std::fs::remove_file(path);
+        let agent = match st.agent.as_str() {
+            "pi" => Agent::Pi,
+            "codex" => Agent::Codex,
+            _ => Agent::Claude,
+        };
+        let mut s = Session::new(agent, st.real, st.args)?;
+        if let Some(t) = termios_from_bytes(&st.termios) {
+            s.orig_termios = t;
+        }
+        let mut parser = vt100::Parser::new_with_callbacks(nz(st.rows), nz(st.cols), 0, TitleCb { title: st.title });
+        parser.process(&st.screen);
+        s.parser = parser;
+        s.track_timers = st.track_timers;
+        s.status = st.status;
+        s.status.pid = s.me;
+        s.compact_plan = st.compact_plan;
+        s.compacted_at = st.compacted_at;
+        s.resume_mode = st.resume_mode;
+        s.pi_resume = st.pi_resume;
+        s.draft = st.draft;
+        s.codex_session = st.codex_session;
+        s.codex_ambiguous = st.codex_ambiguous;
+        s.last_input_at = st.last_input_at;
+        s.last_text_at = st.last_text_at;
+        s.compact_seen = st.compact_seen;
+        s.pi_seen_event = st.pi_seen_event;
+        s.codex_seen_event = st.codex_seen_event;
+        s.asleep = true;
+        s.status.asleep = true;
+        let signals = Signals::install()?;
+        s.raw_mode();
+        if winsize().ws_row != st.rows || winsize().ws_col != st.cols {
+            s.resize(); // resized during the exec
+        } else {
+            s.draw_sleep_screen();
+        }
+        s.status.save();
+        let code = s.event_loop(&signals);
+        Ok(s.finish(code))
     }
 
     /// Claude handled Ctrl+Z and stopped, so the PTY leader stopped. Stop too
@@ -1814,6 +1958,18 @@ mod tests {
     fn only_bare_enter_ctrl_c_and_esc_just_wake() {
         assert!(only_wakes(b"\r") && only_wakes(b"\x03") && only_wakes(b"\x1b"));
         assert!(!only_wakes(b"a") && !only_wakes(b"\rx") && !only_wakes(b"\x1b[A"));
+    }
+
+    #[test]
+    fn terminal_settings_survive_the_handover() {
+        let mut raw: libc::termios = unsafe { std::mem::zeroed() };
+        raw.c_lflag = libc::ICANON | libc::ECHO;
+        raw.c_cc[libc::VMIN] = 1;
+        let t = Termios::from(raw);
+        let back: libc::termios = termios_from_bytes(&termios_bytes(&t)).unwrap().into();
+        assert_eq!(back.c_lflag, raw.c_lflag);
+        assert_eq!(back.c_cc[libc::VMIN], 1);
+        assert!(termios_from_bytes(&[1, 2, 3]).is_none());
     }
 
     #[test]

@@ -37,7 +37,7 @@ const FIRE_AT_RANGE: (f64, f64) = (0.5, 0.95);
 /// How much of the transcript's end to read for the last request.
 const TAIL_BYTES: u64 = 4 << 20;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Plan {
     /// Start compacting at this time, and not after `deadline`.
     pub at: f64,

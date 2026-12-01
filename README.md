@@ -16,7 +16,7 @@ Claude Code · Codex · pi — macOS and Linux
 
 <table>
 <tr>
-<td align="center" width="25%"><h3>1140 → 8 MB</h3>one idle Claude Code session, MCP servers included<br><sub><a href="benchmarks/results/2026-11-28-macos-arm64.md">benchmark</a>, macOS, Claude Code 2.1.332</sub></td>
+<td align="center" width="25%"><h3>957 → 3 MB</h3>one idle Claude Code session, MCP servers included<br><sub><a href="benchmarks/results/2026-12-01-macos-arm64.md">benchmark</a>, macOS, Claude Code 2.1.332</sub></td>
 <td align="center" width="25%"><h3>1.3 s</h3>from your key to Claude back<br><sub>same conversation, your key already in the prompt</sub></td>
 <td align="center" width="25%"><h3>0</h3>extra tokens per wake<br><sub>prompt grew +85 tokens per message, with or without a sleep in between</sub></td>
 <td align="center" width="25%"><h3>100 → 9 MB</h3>one idle Codex session<br><sub>Codex 0.172, same machine</sub></td>
@@ -151,8 +151,10 @@ terminal it owns, passes everything through, and keeps a copy of the screen.
 Claude Code's own hooks tell it when Claude is busy or has background work.
 When the session has been idle long enough and nothing holds it, it stops
 Claude (the conversation is already saved on disk) and draws the copy back
-with the badge. Claude's MCP servers stop with it. What's left is the
-wrapper, about 2 MB. Your first key runs `claude --resume <id>` underneath.
+with the badge. Claude's MCP servers stop with it. The wrapper then restarts
+itself as a fresh process (same pid, same terminal) holding only the screen
+and what to resume: about 2.6 MB. Your first key runs `claude --resume <id>`
+underneath.
 
 Ctrl+Z, `fg`, resizing, tmux, SSH and `claude -p` all work as usual.
 
@@ -166,9 +168,9 @@ on screen after waking. It costs one tiny Claude request.
 ```
 | stage  | tree RSS | processes |
 |--------|---------:|----------:|
-| awake  | 1140 MB  | 10        |
-| asleep |    8 MB  | 1         |
-| woken  | 1022 MB  | 9         |
+| awake  |  957 MB  | 10        |
+| asleep |    3 MB  | 1         |
+| woken  | 1002 MB  | 9         |
 ```
 
 Eight sessions at once: 8.2 GB awake, 80 MB asleep. Forty sleep/wake cycles
