@@ -107,7 +107,8 @@ fn without_cursor_reports(data: &[u8]) -> Vec<u8> {
 }
 
 /// Input without mouse reports (SGR `ESC [ < b ; x ; y M/m`, or X10
-/// `ESC [ M b x y`), and whether any of them was the scroll wheel.
+/// `ESC [ M b x y`), and whether any of them should wake a sleeping session:
+/// the scroll wheel or a button press (a click or tap), not a release.
 fn split_mouse(data: &[u8]) -> (Vec<u8>, bool) {
     let (mut out, mut wheel) = (Vec::with_capacity(data.len()), false);
     let mut i = 0;
@@ -119,12 +120,14 @@ fn split_mouse(data: &[u8]) -> (Vec<u8>, bool) {
                 && rest[3..e].iter().all(|b| b.is_ascii_digit() || *b == b';')
             {
                 let button: u32 = std::str::from_utf8(&rest[3..e]).ok().and_then(|s| s.split(';').next()?.parse().ok()).unwrap_or(0);
-                wheel |= button & 64 != 0;
+                let press = rest[e] == b'M' && button & 32 == 0; // not a release, not motion
+                wheel |= button & 64 != 0 || press;
                 i += e + 1;
                 continue;
             }
         } else if rest.starts_with(b"\x1b[M") && rest.len() >= 6 {
-            wheel |= rest[3].wrapping_sub(32) & 64 != 0;
+            let b = rest[3].wrapping_sub(32);
+            wheel |= b & 64 != 0 || (b & 3 != 3 && b & 32 == 0); // wheel, or a press (3 = release)
             i += 6;
             continue;
         }
@@ -824,8 +827,9 @@ impl Session {
             } else if !keys.is_empty() {
                 self.wake(if only_wakes(&keys) { vec![] } else { keys });
             } else if wheel {
-                // Scrolling means reading the conversation, which only the
-                // agent can show; a click (focusing the tab) doesn't wake it.
+                // Scrolling or a click/tap inside the tab: the user wants the
+                // session (only the agent can scroll the conversation). Just
+                // switching to the tab sends nothing, so that doesn't wake it.
                 self.wake(vec![]);
             }
         } else if let Some(w) = &mut self.waking
@@ -1996,14 +2000,19 @@ mod tests {
     }
 
     #[test]
-    fn the_wheel_wakes_and_clicks_do_not() {
-        // SGR: wheel up (64), wheel down (65), left press and release (0).
+    fn the_wheel_and_a_click_wake_a_release_does_not() {
+        // SGR: wheel up (64), wheel down (65), left press (M) and release (m).
         assert_eq!(split_mouse(b"\x1b[<64;10;5M"), (vec![], true));
         assert_eq!(split_mouse(b"\x1b[<65;1;1M"), (vec![], true));
-        assert_eq!(split_mouse(b"\x1b[<0;10;5M\x1b[<0;10;5m"), (vec![], false));
-        // Keys around a report stay; X10 wheel (64 + 32 = 96 = '`').
-        assert_eq!(split_mouse(b"a\x1b[<0;3;4Mb"), (b"ab".to_vec(), false));
+        assert_eq!(split_mouse(b"\x1b[<0;10;5M"), (vec![], true));
+        assert_eq!(split_mouse(b"\x1b[<0;10;5m"), (vec![], false));
+        // Motion with a button held (32) is not a press.
+        assert_eq!(split_mouse(b"\x1b[<32;10;5M"), (vec![], false));
+        // Keys around a report stay; X10 wheel (64 + 32 = 96 = '`'), X10 release (3 + 32 = '#').
+        assert_eq!(split_mouse(b"a\x1b[<0;3;4mb"), (b"ab".to_vec(), false));
         assert_eq!(split_mouse(b"\x1b[M`!!"), (vec![], true));
+        assert_eq!(split_mouse(b"\x1b[M#!!"), (vec![], false));
+        assert_eq!(split_mouse(b"\x1b[M !!"), (vec![], true)); // X10 left press
         // Not a mouse report: left alone.
         assert_eq!(split_mouse(b"\x1b[A"), (b"\x1b[A".to_vec(), false));
         // Asleep, wheel reports must stay on: nothing after 1000h may turn them off.
