@@ -223,12 +223,16 @@ export default function (pi: any) {
     state.last_event = now();
     write();
   });
-  pi.on("agent_settled", (_e: any, ctx: any) => {
+  // `agent_settled` (newer pi) and `agent_end` (pi 0.73, the current npm
+  // release) both mean the prompt's run is over; listen for either.
+  const settled = (_e: any, ctx: any) => {
     state.busy = false;
     state.last_event = now();
     fromContext(ctx);
     write();
-  });
+  };
+  pi.on("agent_settled", settled);
+  pi.on("agent_end", settled);
   pi.on("tool_execution_start", (e: any) => {
     running.tools.set(String(e?.toolCallId), String(e?.toolName ?? "call"));
     write();

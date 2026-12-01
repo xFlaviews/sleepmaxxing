@@ -140,7 +140,7 @@ same folder can't be told apart, so neither sleeps (unless started with
 `codex resume <id>`). Codex runs turns in a shared background service; sleeping
 frees the Codex tab itself (about 90 MB), not that service.
 
-**pi.** Same wrapper, `pi` shim, plus a small pi extension loaded with `-e`
+**pi.** (Tested with pi 0.73.1.) Same wrapper, `pi` shim, plus a small pi extension loaded with `-e`
 (nothing added to your pi settings) that reports busy, queued messages, open
 dialogs and the prompt draft. It wakes with `pi --session <file>`.
 
