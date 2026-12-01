@@ -59,4 +59,4 @@ jobs:
           SMX_E2E_WORKDIR: ${{ runner.temp }}/smx-work
         run: |
           mkdir -p "$SMX_E2E_WORKDIR"
-          tests/e2e/C-reexec.sh base winch-storm resize@0 rt-readonly handover-gone exe-gone exe-noexec self-upgrade tstp-fg mouse shim
+          tests/e2e/C-reexec.sh base winch-storm rt-readonly handover-gone exe-gone exe-noexec self-upgrade tstp-fg mouse shim

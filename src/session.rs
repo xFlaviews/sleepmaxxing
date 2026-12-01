@@ -388,6 +388,9 @@ pub struct Session {
     pending_input: Vec<u8>,
     /// Codex: a replayed Enter (and what followed it) waiting for Codex to settle.
     codex_enter: Option<CodexEnter>,
+    /// The path we were started through (argv[0], or its PATH match): the
+    /// sleep re-exec goes through it to keep the process's name.
+    invoked: Option<PathBuf>,
     /// The awake tree's largest recent RSS (when, KB), for the badge's figure;
     /// and when it was last sampled.
     rss_peak: (Instant, u64),
@@ -427,12 +430,24 @@ struct AsleepState {
     pi_seen_event: f64,
     codex_seen_event: f64,
     bg_seen: f64,
+    invoked: Option<PathBuf>,
 }
 
 impl AsleepState {
     fn path(pid: u32) -> PathBuf {
         crate::state::runtime_dir().join(format!("{pid}.asleep.json"))
     }
+}
+
+/// The file this process was started through: argv[0] if it is a path, else
+/// the first match on PATH.
+fn invoked_path() -> Option<PathBuf> {
+    let argv0 = PathBuf::from(std::env::args_os().next()?);
+    if argv0.components().count() > 1 {
+        let abs = if argv0.is_absolute() { argv0 } else { std::env::current_dir().ok()?.join(argv0) };
+        return abs.exists().then_some(abs);
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(&argv0)).find(|p| p.is_file())
 }
 
 /// The signals that end or stop us, held across the sleep re-exec.
@@ -649,6 +664,7 @@ impl Session {
             bg_seen: 0.0,
             pending_input: vec![],
             codex_enter: None,
+            invoked: invoked_path(),
             rss_peak: (Instant::now(), 0),
             rss_sampled: Instant::now(),
             last_text_at: 0.0,
@@ -1061,6 +1077,7 @@ impl Session {
             pi_seen_event: self.pi_seen_event,
             codex_seen_event: self.codex_seen_event,
             bg_seen: self.bg_seen,
+            invoked: self.invoked.clone(),
         };
         let path = AsleepState::path(self.me);
         let Ok(json) = serde_json::to_vec(&state) else { return };
@@ -1071,9 +1088,15 @@ impl Session {
         // Look like the same `claude` to the terminal (which names tabs after
         // the process): same name and arguments, through the shim when it is
         // this binary; the state file goes in the environment.
-        let shim = crate::state::shim_dir().join(self.agent.name());
+        // On Linux the process name is the file exec'd, so go through the
+        // path the session was started with (a `claude` symlink), else the
+        // installed shim, when either is this binary.
         let same = |p: &std::path::Path| std::fs::canonicalize(p).ok() == std::fs::canonicalize(&self.exe).ok();
-        let program = if same(&shim) { shim } else { PathBuf::from(&self.exe) };
+        let program = [self.invoked.clone(), Some(crate::state::shim_dir().join(self.agent.name()))]
+            .into_iter()
+            .flatten()
+            .find(|p| same(p))
+            .unwrap_or_else(|| PathBuf::from(&self.exe));
         // A signal between the exec and the new process installing its
         // handlers would kill it with the terminal raw: hold them, the new
         // process takes them once it's ready (the mask survives exec).
@@ -1133,6 +1156,9 @@ impl Session {
         s.pi_seen_event = st.pi_seen_event;
         s.codex_seen_event = st.codex_seen_event;
         s.bg_seen = st.bg_seen;
+        if st.invoked.is_some() {
+            s.invoked = st.invoked;
+        }
         s.asleep = true;
         s.status.asleep = true;
         let signals = Signals::install()?;
