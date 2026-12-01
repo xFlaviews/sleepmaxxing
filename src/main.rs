@@ -83,7 +83,11 @@ fn main() {
     let rest: Vec<String> = argv.collect();
     let invoked_as = Path::new(&argv0).file_name().and_then(|n| n.to_str()).unwrap_or("");
 
-    let result = if invoked_as == "claude" {
+    // A sleeping session that re-executed itself (session.rs sleep_light),
+    // under its own name and arguments so the terminal tab keeps its name.
+    let result = if let Some(state) = std::env::var_os(session::ASLEEP_ENV) {
+        session::Session::resume_asleep(Path::new(&state))
+    } else if invoked_as == "claude" {
         shim(rest)
     } else if invoked_as == "pi" {
         pi_shim(rest)
@@ -96,7 +100,6 @@ fn main() {
             "pi" => pi_shim(tail),
             "codex" => codex_shim(tail),
             "__pty-leader" if !tail.is_empty() => Ok(leader::run(&tail[0], &tail[1..])),
-            "__asleep" if tail.len() == 1 => session::Session::resume_asleep(Path::new(&tail[0])),
             "__migrate-later" if tail.len() == 1 => Ok(migrate::run_later(&tail[0])),
             "__detect" => {
                 // Debug: classify a screen read from stdin; optional window title arg.

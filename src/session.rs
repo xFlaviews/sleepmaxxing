@@ -382,6 +382,9 @@ pub struct Session {
     last_text_at: f64,
 }
 
+/// Names the state file a sleeping session hands to the process it becomes.
+pub const ASLEEP_ENV: &str = "SLEEPMAXXING_ASLEEP";
+
 /// What a sleeping session hands to the fresh process it becomes.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -1009,7 +1012,13 @@ impl Session {
         let path = AsleepState::path(self.me);
         let Ok(json) = serde_json::to_vec(&state) else { return };
         crate::state::write_atomic(&path, &json);
-        let err = crate::retry::exec(Command::new(&self.exe).arg0("sleepmaxxing").arg("__asleep").arg(&path));
+        // Look like the same `claude` to the terminal (which names tabs after
+        // the process): same name and arguments, through the shim when it is
+        // this binary; the state file goes in the environment.
+        let shim = crate::state::shim_dir().join(self.agent.name());
+        let same = |p: &std::path::Path| std::fs::canonicalize(p).ok() == std::fs::canonicalize(&self.exe).ok();
+        let program = if same(&shim) { shim } else { PathBuf::from(&self.exe) };
+        let err = crate::retry::exec(Command::new(&program).arg0(self.agent.name()).args(&self.args).env(ASLEEP_ENV, &path));
         log(&format!("re-exec to sleep light failed, sleeping as is: {err}"));
         let _ = std::fs::remove_file(&path);
     }
@@ -1017,6 +1026,9 @@ impl Session {
     /// The other half of sleep_light: pick up a sleeping session in a fresh
     /// process and wait for a key.
     pub fn resume_asleep(path: &std::path::Path) -> Result<i32> {
+        // Not for the agent we start on wake. Nothing else runs yet, so no
+        // other thread reads the environment.
+        unsafe { std::env::remove_var(ASLEEP_ENV) };
         let st: AsleepState = serde_json::from_slice(&std::fs::read(path)?)?;
         let _ = std::fs::remove_file(path);
         let agent = match st.agent.as_str() {
