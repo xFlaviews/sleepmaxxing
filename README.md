@@ -10,7 +10,7 @@ Claude Code · Codex · pi — macOS and Linux
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![agents](https://img.shields.io/badge/works_with-Claude_Code_·_Codex_·_pi-orange)
 
-<img src="docs/demo.gif" width="760" alt="A Claude Code tab falls asleep: the screen stays as it was with a small badge, 'asleep · freed 562 MB · any key wakes'. One key and Claude is back with the same conversation.">
+<img src="docs/demo.gif" width="760" alt="A Claude Code tab falls asleep: the screen stays as it was, with a small badge, 'asleep · freed 871 MB · any key wakes'. Typing wakes it: the keys show in the prompt box, and Claude is back with the same conversation and the keys in its prompt.">
 
 </div>
 
