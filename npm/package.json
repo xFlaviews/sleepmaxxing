@@ -1,7 +1,7 @@
 {
   "name": "sleepmaxxing",
   "version": "0.1.0",
-  "description": "Put idle Claude Code and pi sessions to sleep to free their memory; resume them on a keystroke.",
+  "description": "Idle Claude Code, Codex and pi sessions sleep and give their RAM back; the screen stays, any key wakes them.",
   "license": "MIT",
   "bin": {
     "sleepmaxxing": "bin/sleepmaxxing.js"

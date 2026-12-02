@@ -7,10 +7,12 @@
 Claude Code · Codex · pi — macOS and Linux
 
 [![ci](https://github.com/xFlaviews/sleepmaxxing/actions/workflows/ci.yml/badge.svg)](https://github.com/xFlaviews/sleepmaxxing/actions/workflows/ci.yml)
-[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![npm](https://img.shields.io/npm/v/sleepmaxxing?color=cb3837)](https://www.npmjs.com/package/sleepmaxxing)
+[![stars](https://img.shields.io/github/stars/xFlaviews/sleepmaxxing?style=flat&color=yellow)](https://github.com/xFlaviews/sleepmaxxing/stargazers)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/xFlaviews/sleepmaxxing/blob/main/LICENSE)
 ![agents](https://img.shields.io/badge/works_with-Claude_Code_·_Codex_·_pi-orange)
 
-<img src="docs/demo.gif" width="760" alt="A Claude Code tab falls asleep: the screen stays as it was, with a small badge, 'asleep · freed 871 MB · any key wakes'. Typing wakes it: the keys show in the prompt box, and Claude is back with the same conversation and the keys in its prompt.">
+<img src="https://raw.githubusercontent.com/xFlaviews/sleepmaxxing/main/docs/demo.gif" width="760" alt="A Claude Code tab falls asleep: the screen stays as it was, with a small badge, 'asleep · freed 871 MB · any key wakes'. Typing wakes it: the keys show in the prompt box, and Claude is back with the same conversation and the keys in its prompt.">
 
 </div>
 
@@ -169,7 +171,7 @@ Ctrl+Z, `fg`, resizing, tmux, SSH and `claude -p` all work as usual.
 
 ## Proof
 
-[`benchmarks/run.sh`](benchmarks/) runs one real session end to end in a
+[`benchmarks/run.sh`](https://github.com/xFlaviews/sleepmaxxing/tree/main/benchmarks) runs one real session end to end in a
 detached tmux: one tiny prompt, sleep, one key, wake. It measures the whole
 process tree at each step and checks that the key and the earlier answer are
 on screen after waking. It costs one tiny Claude request.
@@ -186,7 +188,7 @@ Eight sessions at once: 8.2 GB awake, 80 MB asleep. Forty sleep/wake cycles
 in a row: no growth in the wrapper's memory or open files, no leftover
 processes. Your awake number depends on which MCP servers you have configured.
 
-[`tests/e2e/`](tests/e2e/) holds the attacks that hardened it: scripts that
+[`tests/e2e/`](https://github.com/xFlaviews/sleepmaxxing/tree/main/tests/e2e) holds the attacks that hardened it: scripts that
 try to lose your draft, sleep a session mid-work, crash the wrapper or leak
 processes, with real Claude Code and Codex sessions. Every bug they found is
 fixed.
@@ -213,12 +215,31 @@ and leaves it asleep.
 
 **Windows?** Not yet.
 
+## Privacy
+
+sleepmaxxing sends nothing, ever: no telemetry, no update checks, no account.
+It reads your agents' session files on your machine and writes its state to
+your runtime dir and `~/.config/sleepmaxxing`. `sleepmaxxing stats` counts from
+a local file. See [SECURITY.md](https://github.com/xFlaviews/sleepmaxxing/blob/main/SECURITY.md).
+
 ## Credits
 
 Built on [claude-hibernate](https://github.com/novarii/claude-hibernate) by
 novarii (MIT). Claude Code screen detection rules from
-[herdr](https://herdr.dev) (Apache-2.0). See [NOTICE](NOTICE).
+[herdr](https://herdr.dev) (Apache-2.0). See [NOTICE](https://github.com/xFlaviews/sleepmaxxing/blob/main/NOTICE).
 
 ## License
 
 MIT
+
+## Star history
+
+<a href="https://www.star-history.com/#xFlaviews/sleepmaxxing&Date">
+  <img src="https://api.star-history.com/svg?repos=xFlaviews/sleepmaxxing&type=Date" width="600" alt="Star history of sleepmaxxing">
+</a>
+
+<div align="center">
+
+💤 Your agents sleep. Your RAM wakes up. A star costs 0 MB.
+
+</div>

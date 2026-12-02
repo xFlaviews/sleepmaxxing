@@ -83,7 +83,7 @@ jobs:
             chmod 755 "$dir/bin/sleepmaxxing"
             (cd "$dir" && npm pkg set version="$version" && npm publish --access public)
           done
-          cd npm
+          cd npm && cp ../README.md ../LICENSE .
           npm pkg set version="$version"
           for dir in platforms/*/; do
             npm pkg set "optionalDependencies.@sleepmaxxing/$(basename "$dir")=$version"
