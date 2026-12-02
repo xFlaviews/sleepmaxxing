@@ -1,0 +1,31 @@
+Cargo.lock
+  s_1bb5ca8c44da17::t_6e287af987e247 227
+Cargo.toml
+  s_1bb5ca8c44da17::t_df18833d689c15 3
+npm/package.json
+  s_1bb5ca8c44da17::t_abc76c925bf820 3,32-35
+npm/platforms/darwin-arm64/package.json
+  s_1bb5ca8c44da17::t_dd5114d8153b9d 3
+npm/platforms/darwin-x64/package.json
+  s_1bb5ca8c44da17::t_95ab41eba5026e 3
+npm/platforms/linux-arm64/package.json
+  s_1bb5ca8c44da17::t_63ae89dab63b9b 3
+npm/platforms/linux-x64/package.json
+  s_1bb5ca8c44da17::t_e08f9be6e04fb4 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d61dde0a2ae921d3c69151c7a6f9f3778b20af33",
+  "prompts": {},
+  "sessions": {
+    "s_1bb5ca8c44da17": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ccaa4fd2-0da0-4a48-bc4e-6b37a852741f",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "xFlaviews <155723308+xFlaviews@users.noreply.github.com>"
+    }
+  }
+}
