@@ -1,6 +1,6 @@
 {
   "name": "sleepmaxxing",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Idle Claude Code, Codex and pi sessions sleep and give their RAM back; the screen stays, any key wakes them.",
   "license": "MIT",
   "bin": {
@@ -29,10 +29,10 @@
     "test": "node --test test/sleepmaxxing.test.js"
   },
   "optionalDependencies": {
-    "@sleepmaxxing/darwin-arm64": "0.1.0",
-    "@sleepmaxxing/darwin-x64": "0.1.0",
-    "@sleepmaxxing/linux-x64": "0.1.0",
-    "@sleepmaxxing/linux-arm64": "0.1.0"
+    "@sleepmaxxing/darwin-arm64": "0.1.1",
+    "@sleepmaxxing/darwin-x64": "0.1.1",
+    "@sleepmaxxing/linux-x64": "0.1.1",
+    "@sleepmaxxing/linux-arm64": "0.1.1"
   },
   "repository": {
     "type": "git",
