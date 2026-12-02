@@ -150,6 +150,7 @@ for c in "${CASES[@]}"; do
   echo "== case $c"
   case $c in
   base)
+    rm -f "$FAKE/xdg/sleepmaxxing/naps.log"  # scratch may survive earlier runs
     W=$(start "$s")
     rss0=$(/bin/ps -o rss= -p "$W")
     check "$c: before sleep, agent on the main screen without mouse" [ "$(T display -p -t "$s" '#{alternate_on} #{mouse_any_flag}')" = "0 0" ]
