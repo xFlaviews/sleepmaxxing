@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install sleepmaxxing from GitHub Releases and set up the claude/pi shims.
+# Install sleepmaxxing from GitHub Releases and set up the claude/codex/pi shims.
 #
 #   curl -fsSL https://raw.githubusercontent.com/xFlaviews/sleepmaxxing/main/install.sh | sh
 #   curl -fsSL .../install.sh | sh -s -- --yes      # skip the confirmation
@@ -54,7 +54,7 @@ sleepmaxxing setup will:
 
   1. download             sleepmaxxing-$target from github.com/$REPO
   2. install it to        $dir/sleepmaxxing
-  3. create the shims     $shim_dir/claude (and pi, codex, if installed)
+  3. create the shims     $shim_dir/ for claude, codex, pi (those installed)
   4. write a config       ${XDG_CONFIG_HOME:-$HOME/.config}/sleepmaxxing/config.toml (if missing)
   5. $rc_step
          # sleepmaxxing

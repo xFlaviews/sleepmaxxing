@@ -81,7 +81,7 @@ async function setup(yes) {
   console.log(`sleepmaxxing setup will:
 
   1. copy the binary to   ${dest}
-  2. create the shims     ${shimDir}/claude (and pi, codex, if installed)
+  2. create the shims     ${shimDir}/ for claude, codex, pi (those installed)
                           -> ${dest}
   3. write a config       ${path.join(process.env.XDG_CONFIG_HOME || path.join(home, ".config"), "sleepmaxxing", "config.toml")} (if missing)
   4. ${rc ? `append to ${rc}:` : "print the PATH line to add yourself (fish):"}

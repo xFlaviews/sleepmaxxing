@@ -218,36 +218,31 @@ pub fn signal(sel: &[String], wake: bool) -> Result<()> {
 pub fn install(write_rc: bool) -> Result<()> {
     let exe = std::env::current_exe()?.canonicalize()?;
     let mut cfg = Config::load();
-    let real = find_real_claude(cfg.real_claude.as_deref(), Wait::No).context("could not find the real `claude` binary; install Claude Code first")?;
+    // Shim every agent that is installed; any one of them is enough.
+    let real = find_real_claude(cfg.real_claude.as_deref(), Wait::No);
+    let real_pi = find_real_pi(cfg.real_pi.as_deref(), Wait::No);
+    let real_codex = find_real_codex(cfg.real_codex.as_deref(), Wait::No);
+    if real.is_none() && real_pi.is_none() && real_codex.is_none() {
+        anyhow::bail!("found none of `claude`, `codex`, `pi`: install one of them first");
+    }
     let dir = shim_dir();
     std::fs::create_dir_all(&dir)?;
-    let shim = dir.join("claude");
-    let _ = std::fs::remove_file(&shim);
-    symlink(&exe, &shim)?;
-    println!("shim       {} -> {}", shim.display(), exe.display());
-    println!("real       {}", real.display());
-    // pi is optional: shim it only where it is installed.
-    let real_pi = find_real_pi(cfg.real_pi.as_deref(), Wait::No);
-    if let Some(real_pi) = &real_pi {
-        let pi_shim = dir.join("pi");
-        let _ = std::fs::remove_file(&pi_shim);
-        symlink(&exe, &pi_shim)?;
-        println!("shim       {} -> {}", pi_shim.display(), exe.display());
-        println!("real       {}", real_pi.display());
-    }
-    // So is Codex.
-    let real_codex = find_real_codex(cfg.real_codex.as_deref(), Wait::No);
-    if let Some(real_codex) = &real_codex {
-        let codex_shim = dir.join("codex");
-        let _ = std::fs::remove_file(&codex_shim);
-        symlink(&exe, &codex_shim)?;
-        println!("shim       {} -> {}", codex_shim.display(), exe.display());
-        println!("real       {}", real_codex.display());
+    let mut shimmed = vec![];
+    for (name, found) in [("claude", &real), ("pi", &real_pi), ("codex", &real_codex)] {
+        let Some(found) = found else { continue };
+        let shim = dir.join(name);
+        let _ = std::fs::remove_file(&shim);
+        symlink(&exe, &shim)?;
+        println!("shim       {} -> {}", shim.display(), exe.display());
+        println!("real       {}", found.display());
+        shimmed.push(name);
     }
 
     let path = config_path();
     if !path.exists() {
-        cfg.real_claude.get_or_insert_with(|| real.to_string_lossy().into_owned());
+        if let Some(p) = &real {
+            cfg.real_claude.get_or_insert_with(|| p.to_string_lossy().into_owned());
+        }
         if let Some(p) = &real_pi {
             cfg.real_pi.get_or_insert_with(|| p.to_string_lossy().into_owned());
         }
@@ -260,21 +255,22 @@ pub fn install(write_rc: bool) -> Result<()> {
     }
 
     let line = format!("export PATH=\"{}:$PATH\"", dir.display()).replace(&std::env::var("HOME").unwrap_or_default(), "$HOME");
+    let first = shimmed[0];
     let on_path = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|d| d.join("claude"))
+        .map(|d| d.join(first))
         .find(|p| p.exists())
-        .is_some_and(|p| p == shim);
+        .is_some_and(|p| p == dir.join(first));
     if on_path {
-        println!("\n`claude` already resolves to the shim. New sessions will hibernate when idle.");
+        println!("\n`{first}` already resolves to the shim. New sessions will hibernate when idle.");
     } else if write_rc {
         let rc = rc_file().context("unknown shell; add the PATH line yourself")?;
         let existing = std::fs::read_to_string(&rc).unwrap_or_default();
         if !existing.contains(&line) {
             std::fs::write(&rc, format!("{existing}\n# sleepmaxxing\n{line}\n"))?;
         }
-        println!("\nadded to {}. Open a new shell (or `source` it) and start `claude`.", rc.display());
+        println!("\nadded to {}. Open a new shell (or `source` it) and start `{first}`.", rc.display());
     } else {
-        println!("\nPut the shim ahead of the real claude on your PATH:\n\n    {line}\n");
+        println!("\nPut the shims ahead of the real {first} on your PATH:\n\n    {line}\n");
         if let Some(rc) = rc_file() {
             println!("Or run `sleepmaxxing install --write-rc` to append it to {}.", rc.display());
         }
