@@ -59,6 +59,11 @@ jobs:
   npm:
     needs: build
     runs-on: ubuntu-latest
+    # Trusted publishing: npm checks this workflow's OIDC identity, so no
+    # token is stored anywhere (configured per package with `npm trust github`).
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -69,11 +74,6 @@ jobs:
         with:
           path: artifacts
       - name: Publish platform packages, then the main package
-        # Skipped until the NPM_TOKEN secret exists, so a release still
-        # produces the GitHub binaries.
-        if: env.NODE_AUTH_TOKEN != ''
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           version="${GITHUB_REF_NAME#v}"
           for dir in npm/platforms/*/; do
