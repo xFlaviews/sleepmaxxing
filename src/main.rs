@@ -19,6 +19,7 @@ mod pi;
 mod retry;
 mod session;
 mod state;
+mod stats;
 
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -41,6 +42,7 @@ usage:
   sleepmaxxing install [--write-rc]  put the `claude` (and `pi`) shims on PATH
   sleepmaxxing uninstall
   sleepmaxxing config            show the effective config
+  sleepmaxxing stats             how much memory naps have freed (kept on this machine only)
 ";
 
 fn shim(args: Vec<String>) -> anyhow::Result<i32> {
@@ -122,6 +124,10 @@ fn main() {
             "install" => cli::install(tail.iter().any(|a| a == "--write-rc")).map(|_| 0),
             "uninstall" => cli::uninstall().map(|_| 0),
             "config" => cli::show_config().map(|_| 0),
+            "stats" => {
+                stats::show();
+                Ok(0)
+            }
             "-V" | "--version" | "version" => {
                 println!("sleepmaxxing {}", env!("CARGO_PKG_VERSION"));
                 Ok(0)

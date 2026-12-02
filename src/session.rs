@@ -1005,6 +1005,7 @@ impl Session {
         self.status.asleep = true;
         self.status.since = now();
         self.compacted_at = None;
+        crate::stats::record(self.status.freed_kb);
         let id = self.status.session_id.clone().unwrap_or_default();
         if self.agent == Agent::Pi && self.cfg.sleep_with_draft {
             self.draft = self.last_draft().or(self.draft.take());

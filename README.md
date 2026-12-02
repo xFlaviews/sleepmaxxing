@@ -93,6 +93,7 @@ sleepmaxxing status [--watch]        sessions, awake or asleep and why, memory h
 sleepmaxxing sleep <pid|id|all>      put to sleep now (if nothing holds it awake)
 sleepmaxxing wake  <pid|id|all>      wake without switching tabs
 sleepmaxxing config                  the settings in effect
+sleepmaxxing stats                   total memory freed so far (counted on your machine, never sent)
 sleepmaxxing uninstall
 ```
 
@@ -105,6 +106,14 @@ $ sleepmaxxing status
    94607  codex  asleep    41m     5 MB                          Reply OK
    57100  claude held      12m   318 MB  cron e3946f1b           Nightly report loop
 ```
+
+```
+$ sleepmaxxing stats
+💤 sleepmaxxing freed 48.2 GB of RAM across 61 naps in 3 days
+```
+
+Post yours. The tally lives in `~/.config/sleepmaxxing/naps.log` (time and
+KB per nap) and never leaves your machine: sleepmaxxing has no telemetry.
 
 ## Configure
 

@@ -161,6 +161,7 @@ for c in "${CASES[@]}"; do
     lim=4096; [ "$(uname)" = Linux ] && lim=6144
     check "$c: asleep RSS < $((lim / 1024)) MB" [ "$rss1" -lt "$lim" ]
     check "$c: hand-over file removed" sh -c "! ls $RT/sleepmaxxing/$W.asleep.json 2>/dev/null"
+    check "$c: the nap is counted in stats" sh -c "fsmx_out=\$(env XDG_CONFIG_HOME=$FAKE/xdg $BIN stats); echo \"\$fsmx_out\" | grep -q 'across 1 nap'"
     check "$c: badge on the bottom row" badge_bottom "$s"
     check "$c: alt screen + mouse on while asleep" [ "$(T display -p -t "$s" '#{alternate_on} #{mouse_standard_flag}')" = "1 1" ]
     T send-keys -t "$s" "w"; T send-keys -t "$s" "x"; sleep 0.3; T send-keys -t "$s" Enter
