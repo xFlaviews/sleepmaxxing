@@ -1,6 +1,6 @@
 {
   "name": "@sleepmaxxing/darwin-arm64",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "The sleepmaxxing binary for darwin arm64 (aarch64-apple-darwin). Install `sleepmaxxing` instead.",
   "license": "MIT",
   "os": [
